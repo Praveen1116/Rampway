@@ -1,0 +1,950 @@
+import { useEffect, useState } from "react";
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from "recharts";
+import {
+  AlertTriangle,
+  BookOpen,
+  Calendar,
+  Check,
+  Database,
+  FileText,
+  GitBranch,
+  Lock,
+  Mail,
+  Plus,
+  RefreshCw,
+  ShieldCheck,
+  Unlock,
+  X,
+} from "lucide-react";
+import { ApiError, api } from "../api";
+import type {
+  AIReview,
+  ActionQueueItem,
+  AuditLog,
+  BundledDigest,
+  Employee,
+  HROverview,
+  MCPConnector,
+  NotionSyncResult,
+  Phase,
+  Pillar,
+  OwnerType,
+  ToastMessage,
+} from "../types";
+
+interface HRViewProps {
+  currentUser: Employee;
+  onToast: (kind: ToastMessage["kind"], text: string) => void;
+}
+
+type HRTab = "overview" | "queue" | "audit" | "mcp" | "builder";
+
+const TABS: Array<{ key: HRTab; label: string }> = [
+  { key: "overview", label: "Overview" },
+  { key: "queue", label: "Action Queue" },
+  { key: "audit", label: "Audit & Governance" },
+  { key: "mcp", label: "MCP Hub" },
+  { key: "builder", label: "Journey Builder" },
+];
+
+const CONNECTOR_ICONS: Record<string, typeof Mail> = {
+  notion: FileText,
+  email: Mail,
+  hrms: Database,
+  lms: BookOpen,
+  calendar: Calendar,
+  github: GitBranch,
+};
+
+const PHASE_LABELS: Record<string, string> = {
+  pre_joining: "Pre-Joining",
+  onboarding: "Day 1–30",
+  post_onboarding: "Day 30–90",
+};
+
+export function HRView({ currentUser, onToast }: HRViewProps) {
+  const [tab, setTab] = useState<HRTab>("overview");
+  const [overview, setOverview] = useState<HROverview | null>(null);
+  const [queue, setQueue] = useState<ActionQueueItem[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [connectors, setConnectors] = useState<MCPConnector[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const [activeReview, setActiveReview] = useState<AIReview | null>(null);
+  const [activeDigest, setActiveDigest] = useState<BundledDigest | null>(null);
+  const [activeNotion, setActiveNotion] = useState<NotionSyncResult | null>(null);
+  const [busyId, setBusyId] = useState<string | null>(null);
+
+  // Journey Builder state
+  const [taskKey, setTaskKey] = useState("product_analytics_deepdive");
+  const [title, setTitle] = useState("Product Funnel & Telemetry Walkthrough");
+  const [description, setDescription] = useState(
+    "Review activation funnel metrics, experiment tracking, and event schema standards."
+  );
+  const [phase, setPhase] = useState<Phase>("onboarding");
+  const [timelineLabel, setTimelineLabel] = useState("Day 12-16");
+  const [pillar, setPillar] = useState<Pillar>("build");
+  const [ownerType, setOwnerType] = useState<OwnerType>("joiner");
+  const [targetRole, setTargetRole] = useState("Product Engineer");
+  const [slaDays, setSlaDays] = useState(16);
+  const [isCompliance, setIsCompliance] = useState(false);
+  const [isFirstWin, setIsFirstWin] = useState(false);
+  const [creatingTpl, setCreatingTpl] = useState(false);
+
+  const loadAll = async () => {
+    setLoading(true);
+    try {
+      const [ov, q, logs, mcp] = await Promise.all([
+        api.getHROverview(currentUser.id),
+        api.getActionQueue(currentUser.id),
+        api.getAuditLogs(currentUser.id),
+        api.getMCPStatus(),
+      ]);
+      setOverview(ov);
+      setQueue(q);
+      setAuditLogs(logs);
+      setConnectors(mcp);
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to load HR data";
+      onToast("danger", msg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void loadAll();
+  }, [currentUser.id]);
+
+  const handleRunReview = async (empId: string) => {
+    setBusyId(`rev:${empId}`);
+    try {
+      const res = await api.runAIReview(empId, currentUser.id);
+      setActiveReview(res);
+      onToast("success", `AI Review queued (#${res.action_id}) · ${res.risk_level}`);
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Review failed";
+      onToast("danger", msg);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDigest = async (managerId: string) => {
+    setBusyId(`dig:${managerId}`);
+    try {
+      const res = await api.runBundledDigest(managerId, currentUser.id);
+      setActiveDigest(res);
+      onToast("success", `Bundled digest queued for ${res.manager_name} (${res.email_count} email)`);
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Digest failed";
+      onToast("danger", msg);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleNotionSync = async (empId: string) => {
+    setBusyId(`notion:${empId}`);
+    try {
+      const res = await api.syncBriefToNotion(empId, currentUser.id);
+      setActiveNotion(res);
+      onToast("success", `Notion brief ${res.status}`);
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Sync failed";
+      onToast("danger", msg);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleApprove = async (actionId: number) => {
+    setBusyId(`app:${actionId}`);
+    try {
+      const res = await api.approveAction(actionId, currentUser.id);
+      onToast("success", `Action #${actionId} approved · Email MCP: ${res.mcp_result.status}`);
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Approve failed";
+      onToast("danger", msg);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleDismiss = async (actionId: number) => {
+    setBusyId(`dis:${actionId}`);
+    try {
+      await api.dismissAction(actionId, currentUser.id);
+      onToast("neutral", `Action #${actionId} dismissed`);
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Dismiss failed";
+      onToast("danger", msg);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleCreateTemplate = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setCreatingTpl(true);
+    try {
+      const res = await api.createTaskTemplate(
+        {
+          task_key: taskKey.trim().toLowerCase(),
+          title: title.trim(),
+          description: description.trim(),
+          phase,
+          timeline_label: timelineLabel.trim(),
+          pillar,
+          owner_type: ownerType,
+          target_role: targetRole.trim(),
+          sla_days: Number(slaDays),
+          is_compliance: isCompliance,
+          is_first_win: isFirstWin,
+        },
+        currentUser.id
+      );
+      onToast(
+        "success",
+        `Created "${res.title}" — assigned to ${res.assigned_employee_ids.length} joiner(s)`
+      );
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to create task";
+      onToast("danger", msg);
+    } finally {
+      setCreatingTpl(false);
+    }
+  };
+
+  const pendingQueueCount = queue.filter((q) => q.status === "pending_approval").length;
+
+  const phaseChartData = overview
+    ? Object.entries(overview.phase_breakdown).map(([k, v]) => ({
+        name: PHASE_LABELS[k] || k,
+        completed: v.completion_pct,
+      }))
+    : [];
+
+  const deptChartData = overview
+    ? Object.entries(overview.department_averages).map(([dept, v]) => ({
+        department: dept,
+        progress: v.avg_progress_pct,
+        health: v.avg_health_score,
+      }))
+    : [];
+
+  if (loading && !overview) {
+    return <div className="rw-card h-48 animate-pulse bg-[#F5F5F4]" />;
+  }
+
+  return (
+    <div className="space-y-6">
+      {/* Header */}
+      <section className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
+        <div className="space-y-1">
+          <div className="flex items-center gap-2">
+            <span className="rw-badge">HR / People Operations</span>
+            <span className="rw-badge rw-badge-accent">DPDP-Aligned Design (Demo)</span>
+          </div>
+          <h1 className="text-[24px] font-semibold tracking-[-0.02em] text-[#1C1917]">
+            Organization Onboarding Ops
+          </h1>
+          <p className="text-[13.5px] text-[#57534E]">
+            Monitor completion health, clear systemic bottlenecks, and approve agent-drafted actions.
+          </p>
+        </div>
+
+        <button type="button" onClick={loadAll} className="rw-btn-ghost self-start sm:self-auto">
+          <RefreshCw className="h-3.5 w-3.5 text-[#57534E]" />
+          Refresh
+        </button>
+      </section>
+
+      {/* Clean Underline Tabs */}
+      <nav className="flex gap-6 overflow-x-auto border-b border-[#E7E5E4]">
+        {TABS.map((t) => {
+          const active = tab === t.key;
+          return (
+            <button
+              key={t.key}
+              type="button"
+              onClick={() => setTab(t.key)}
+              className={`relative whitespace-nowrap pb-3 text-[13.5px] font-medium transition-colors ${
+                active ? "text-[#1C1917]" : "text-[#78716C] hover:text-[#57534E]"
+              }`}
+            >
+              <span>{t.label}</span>
+              {t.key === "queue" && pendingQueueCount > 0 && (
+                <span className="ml-2 rounded-full bg-[#C2410C] px-1.5 py-0.5 text-[10.5px] font-semibold text-white rw-tabular">
+                  {pendingQueueCount}
+                </span>
+              )}
+              {active && (
+                <span className="absolute inset-x-0 bottom-0 h-[2px] bg-[#1C1917]" />
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* === TAB: OVERVIEW === */}
+      {tab === "overview" && overview && (
+        <div className="space-y-6">
+          <section className="grid grid-cols-1 gap-4 sm:grid-cols-2 lg:grid-cols-4">
+            <div className="rw-card">
+              <div className="text-[12px] font-medium text-[#78716C]">Active Joiners</div>
+              <div className="mt-2 text-[28px] font-semibold tracking-[-0.02em] text-[#1C1917] rw-tabular">
+                {overview.total_joiners}
+              </div>
+            </div>
+            <div className="rw-card">
+              <div className="text-[12px] font-medium text-[#78716C]">Avg Progress</div>
+              <div className="mt-2 text-[28px] font-semibold tracking-[-0.02em] text-[#1C1917] rw-tabular">
+                {overview.avg_progress_pct}%
+              </div>
+            </div>
+            <div className="rw-card">
+              <div className="text-[12px] font-medium text-[#78716C]">Avg Health Score</div>
+              <div className="mt-2 text-[28px] font-semibold tracking-[-0.02em] text-[#1C1917] rw-tabular">
+                {overview.avg_health_score}
+                <span className="ml-1 text-[14px] font-normal text-[#78716C]">/100</span>
+              </div>
+            </div>
+            <div className="rw-card">
+              <div className="text-[12px] font-medium text-[#78716C]">Sensitive Access Locked</div>
+              <div className="mt-2 flex items-baseline gap-2">
+                <span className="text-[28px] font-semibold tracking-[-0.02em] text-[#1C1917] rw-tabular">
+                  {overview.locked_access_count}
+                </span>
+                {overview.locked_access_count > 0 && (
+                  <span className="rw-badge rw-badge-danger">Compliance</span>
+                )}
+              </div>
+            </div>
+          </section>
+
+          {/* Charts (monochrome charcoal / stone / terracotta) */}
+          <section className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <div className="rw-card space-y-4">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">Phase Completion (%)</h2>
+                <p className="text-[12px] text-[#78716C]">Across all 5 sample new joiners</p>
+              </div>
+              <div className="h-[220px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={phaseChartData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E4" vertical={false} />
+                    <XAxis dataKey="name" tick={{ fill: "#57534E", fontSize: 12 }} axisLine={false} tickLine={false} />
+                    <YAxis domain={[0, 100]} tick={{ fill: "#78716C", fontSize: 11 }} axisLine={false} tickLine={false} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#FFFFFF",
+                        border: "1px solid #E7E5E4",
+                        borderRadius: "8px",
+                        fontSize: "12px",
+                      }}
+                    />
+                    <Bar dataKey="completed" fill="#1C1917" radius={[4, 4, 0, 0]} maxBarSize={48} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+
+            <div className="rw-card space-y-4">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">Department Progress & Health</h2>
+                <p className="text-[12px] text-[#78716C]">Charcoal: progress · Stone: health score</p>
+              </div>
+              <div className="h-[220px] w-full">
+                <ResponsiveContainer width="100%" height="100%">
+                  <BarChart data={deptChartData} margin={{ top: 8, right: 8, left: -16, bottom: 0 }}>
+                    <CartesianGrid strokeDasharray="3 3" stroke="#E7E5E4" vertical={false} />
+                    <XAxis dataKey="department" tick={{ fill: "#57534E", fontSize: 12 }} axisLine={false} tickLine={false} />
+                    <YAxis domain={[0, 100]} tick={{ fill: "#78716C", fontSize: 11 }} axisLine={false} tickLine={false} />
+                    <Tooltip
+                      contentStyle={{
+                        backgroundColor: "#FFFFFF",
+                        border: "1px solid #E7E5E4",
+                        borderRadius: "8px",
+                        fontSize: "12px",
+                      }}
+                    />
+                    <Bar dataKey="progress" fill="#1C1917" radius={[4, 4, 0, 0]} maxBarSize={32} />
+                    <Bar dataKey="health" fill="#A8A29E" radius={[4, 4, 0, 0]} maxBarSize={32} />
+                  </BarChart>
+                </ResponsiveContainer>
+              </div>
+            </div>
+          </section>
+
+          {/* Process Debt & Manager Load */}
+          <section className="grid grid-cols-1 gap-6 lg:grid-cols-2">
+            <div className="rw-card space-y-3">
+              <div className="flex items-center justify-between">
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">Process Debt Alerts</h2>
+                <span className="rw-badge rw-badge-warning rw-tabular">
+                  {overview.process_debt.length} repeated
+                </span>
+              </div>
+              <p className="text-[12px] text-[#78716C]">
+                Tasks delayed or pending across 2+ joiners — signals systemic bottlenecks.
+              </p>
+              {overview.process_debt.length === 0 ? (
+                <p className="text-[13px] text-[#78716C]">No repeat bottlenecks detected.</p>
+              ) : (
+                <ul className="divide-y divide-[#E7E5E4]">
+                  {overview.process_debt.map((d) => (
+                    <li key={d.task_key} className="flex items-center justify-between py-2.5 text-[13px]">
+                      <div>
+                        <div className="font-medium text-[#1C1917]">{d.title}</div>
+                        <div className="text-[11.5px] text-[#78716C] capitalize">
+                          Owner: {d.owner_type} · {d.affected_employee_ids.join(", ")}
+                        </div>
+                      </div>
+                      <span className="rw-badge rw-badge-warning rw-tabular">
+                        <AlertTriangle className="h-3 w-3" />
+                        {d.affected_joiner_count} joiners
+                      </span>
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </div>
+
+            <div className="rw-card p-0 overflow-hidden">
+              <div className="border-b border-[#E7E5E4] px-6 py-4">
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">Manager Load</h2>
+              </div>
+              <table className="w-full text-left text-[13px]">
+                <thead className="border-b border-[#E7E5E4] bg-[#FAFAF9] text-[11.5px] font-medium text-[#78716C]">
+                  <tr>
+                    <th className="px-6 py-2.5">Manager</th>
+                    <th className="px-3 py-2.5">Joiners</th>
+                    <th className="px-3 py-2.5">Overdue</th>
+                    <th className="px-6 py-2.5 text-right">Digest</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E7E5E4]">
+                  {overview.manager_load.map((m) => (
+                    <tr key={m.manager_id}>
+                      <td className="px-6 py-3">
+                        <div className="font-medium text-[#1C1917]">{m.manager_name}</div>
+                        <div className="text-[11.5px] text-[#78716C]">{m.department}</div>
+                      </td>
+                      <td className="px-3 py-3 rw-tabular text-[#57534E]">{m.active_joiners}</td>
+                      <td className="px-3 py-3 rw-tabular">
+                        <span
+                          className={
+                            m.overdue_company_tasks > 0 ? "rw-badge rw-badge-warning" : "rw-badge"
+                          }
+                        >
+                          {m.overdue_company_tasks}
+                        </span>
+                      </td>
+                      <td className="px-6 py-3 text-right">
+                        <button
+                          type="button"
+                          onClick={() => handleDigest(m.manager_id)}
+                          disabled={busyId === `dig:${m.manager_id}`}
+                          className="rw-btn-ghost py-1 text-[12px]"
+                        >
+                          <Mail className="h-3 w-3" />
+                          {busyId === `dig:${m.manager_id}` ? "Drafting…" : "Bundle"}
+                        </button>
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Full 5-Joiner Roster */}
+          <section className="rw-card p-0 overflow-hidden">
+            <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
+              <h2 className="text-[15px] font-semibold text-[#1C1917]">All New Joiners</h2>
+              <span className="text-[12px] text-[#78716C] rw-tabular">
+                Surveys: {overview.survey_summary.total_responses}
+                {overview.survey_summary.avg_score !== null
+                  ? ` (avg ${overview.survey_summary.avg_score}/5)`
+                  : ""}
+              </span>
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[13px]">
+                <thead className="border-b border-[#E7E5E4] bg-[#FAFAF9] text-[11.5px] font-medium text-[#78716C]">
+                  <tr>
+                    <th className="px-6 py-3">Employee</th>
+                    <th className="px-4 py-3">Entity / Manager</th>
+                    <th className="px-4 py-3">Progress</th>
+                    <th className="px-4 py-3">Health</th>
+                    <th className="px-4 py-3">Access</th>
+                    <th className="px-6 py-3 text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E7E5E4]">
+                  {overview.joiners.map((j) => {
+                    const locked = j.metrics.sensitive_access_status === "LOCKED";
+                    return (
+                      <tr key={j.employee.id} className="hover:bg-[#FAFAF9]/60">
+                        <td className="px-6 py-3.5">
+                          <div className="font-medium text-[#1C1917]">{j.employee.name}</div>
+                          <div className="text-[12px] text-[#78716C]">
+                            {j.employee.designation} · {j.employee.department}
+                          </div>
+                        </td>
+                        <td className="px-4 py-3.5 text-[#57534E]">
+                          <div>{j.employee.entity}</div>
+                          <div className="text-[11.5px] text-[#78716C]">{j.manager_name || "—"}</div>
+                        </td>
+                        <td className="px-4 py-3.5 rw-tabular">
+                          <div className="font-medium text-[#1C1917]">
+                            {j.metrics.overall_progress_pct}%
+                          </div>
+                          <div className="text-[11px] text-[#78716C]">
+                            J {j.metrics.joiner_output_pct}% / C {j.metrics.company_delivery_pct}%
+                          </div>
+                        </td>
+                        <td className="px-4 py-3.5 rw-tabular">
+                          <span
+                            className={
+                              j.metrics.health_score < 55
+                                ? "rw-badge rw-badge-danger"
+                                : j.metrics.health_score < 80
+                                  ? "rw-badge rw-badge-warning"
+                                  : "rw-badge rw-badge-success"
+                            }
+                          >
+                            {j.metrics.health_score}
+                          </span>
+                        </td>
+                        <td className="px-4 py-3.5">
+                          <span className={locked ? "rw-badge rw-badge-danger" : "rw-badge rw-badge-success"}>
+                            {locked ? <Lock className="h-3 w-3" /> : <Unlock className="h-3 w-3" />}
+                            {j.metrics.sensitive_access_status}
+                          </span>
+                        </td>
+                        <td className="px-6 py-3.5 text-right">
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => handleRunReview(j.employee.id)}
+                              disabled={busyId === `rev:${j.employee.id}`}
+                              className="rw-btn-ghost py-1 text-[12px]"
+                            >
+                              {busyId === `rev:${j.employee.id}` ? "Running…" : "AI Review"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleNotionSync(j.employee.id)}
+                              disabled={busyId === `notion:${j.employee.id}`}
+                              className="rw-btn-ghost py-1 text-[12px]"
+                            >
+                              Notion Brief
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Inline Feedback Cards when actions run from Overview */}
+          {(activeReview || activeDigest || activeNotion) && (
+            <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+              {activeReview && (
+                <div className="rw-card space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[14px] font-semibold text-[#1C1917]">
+                      Latest AI Review (Queued #{activeReview.action_id})
+                    </h3>
+                    <span className="rw-badge">{activeReview.mode}</span>
+                  </div>
+                  <p className="text-[13px] text-[#57534E]">{activeReview.executive_summary}</p>
+                  <button
+                    type="button"
+                    onClick={() => setTab("queue")}
+                    className="rw-btn-ghost py-1 text-[12px]"
+                  >
+                    Open Action Queue
+                  </button>
+                </div>
+              )}
+              {activeDigest && (
+                <div className="rw-card space-y-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[14px] font-semibold text-[#1C1917]">
+                      Bundled Digest (#{activeDigest.action_id})
+                    </h3>
+                    <span className="rw-badge rw-badge-accent">
+                      {activeDigest.email_count} email
+                    </span>
+                  </div>
+                  <p className="text-[13px] text-[#57534E]">
+                    {activeDigest.draft_email.subject}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setTab("queue")}
+                    className="rw-btn-ghost py-1 text-[12px]"
+                  >
+                    Review in Queue
+                  </button>
+                </div>
+              )}
+              {activeNotion && (
+                <div className="rw-card space-y-2 lg:col-span-2">
+                  <div className="flex items-center justify-between">
+                    <h3 className="text-[14px] font-semibold text-[#1C1917]">
+                      {activeNotion.title}
+                    </h3>
+                    <span className="rw-badge rw-badge-warning">
+                      Notion: {activeNotion.status}
+                    </span>
+                  </div>
+                  <p className="text-[12.5px] text-[#78716C] rw-tabular">
+                    {activeNotion.preview_blocks.length} structured blocks generated.
+                  </p>
+                </div>
+              )}
+            </section>
+          )}
+        </div>
+      )}
+
+      {/* === TAB: ACTION QUEUE === */}
+      {tab === "queue" && (
+        <section className="space-y-4">
+          {queue.length === 0 ? (
+            <div className="rw-card text-[13px] text-[#78716C]">
+              Action Queue is empty. Run an AI Review or Bundled Digest from Overview to queue a draft for human approval.
+            </div>
+          ) : (
+            queue.map((item) => (
+              <div key={item.id} className="rw-card space-y-4">
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="text-[14px] font-semibold text-[#1C1917]">
+                        {item.subject}
+                      </span>
+                      <span
+                        className={
+                          item.priority === "critical"
+                            ? "rw-badge rw-badge-danger"
+                            : "rw-badge rw-badge-warning"
+                        }
+                      >
+                        {item.priority}
+                      </span>
+                      <span
+                        className={
+                          item.status === "approved"
+                            ? "rw-badge rw-badge-success"
+                            : item.status === "dismissed"
+                              ? "rw-badge"
+                              : "rw-badge rw-badge-accent"
+                        }
+                      >
+                        {item.status.replace("_", " ")}
+                      </span>
+                    </div>
+                    <p className="text-[12px] text-[#78716C] rw-tabular">
+                      To: {item.target_owner_name || item.target_owner_id} (
+                      {item.target_owner_email || "—"}) · Bundled:{" "}
+                      {item.bundled_employee_ids.join(", ")} ·{" "}
+                      {new Date(item.created_at).toLocaleString()}
+                    </p>
+                  </div>
+
+                  {item.status === "pending_approval" && (
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => handleApprove(item.id)}
+                        disabled={busyId === `app:${item.id}`}
+                        className="rw-btn-primary"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        {busyId === `app:${item.id}`
+                          ? "Sending…"
+                          : "Approve & Send (Email MCP)"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleDismiss(item.id)}
+                        disabled={busyId === `dis:${item.id}`}
+                        className="rw-btn-ghost"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                        Dismiss
+                      </button>
+                    </div>
+                  )}
+                </div>
+
+                <pre className="whitespace-pre-wrap rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-4 font-mono text-[12px] text-[#57534E]">
+                  {item.draft_body}
+                </pre>
+
+                {item.outcome_note && (
+                  <p className="text-[12px] text-[#78716C]">Outcome: {item.outcome_note}</p>
+                )}
+              </div>
+            ))
+          )}
+        </section>
+      )}
+
+      {/* === TAB: AUDIT & GOVERNANCE === */}
+      {tab === "audit" && (
+        <section className="rw-card p-0 overflow-hidden">
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E5E4] px-6 py-4">
+            <div>
+              <h2 className="text-[15px] font-semibold text-[#1C1917]">
+                Immutable Audit Log (Append-Only)
+              </h2>
+              <p className="text-[12px] text-[#78716C]">
+                Every task update, AI review, safety escalation, and MCP write is recorded.
+              </p>
+            </div>
+            <span className="rw-badge rw-badge-success">
+              <ShieldCheck className="h-3 w-3" />
+              DPDP-Aligned Design (Demo)
+            </span>
+          </div>
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-[12.5px]">
+              <thead className="border-b border-[#E7E5E4] bg-[#FAFAF9] text-[11.5px] font-medium text-[#78716C]">
+                <tr>
+                  <th className="px-6 py-3">Timestamp</th>
+                  <th className="px-4 py-3">Actor</th>
+                  <th className="px-4 py-3">Role</th>
+                  <th className="px-4 py-3">Action</th>
+                  <th className="px-4 py-3">Target</th>
+                  <th className="px-6 py-3">PII Masked</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E7E5E4]">
+                {auditLogs.map((log) => (
+                  <tr key={log.id}>
+                    <td className="px-6 py-3 rw-tabular text-[#57534E] whitespace-nowrap">
+                      {new Date(log.created_at).toLocaleString()}
+                    </td>
+                    <td className="px-4 py-3 font-mono text-[11.5px] text-[#1C1917]">
+                      {log.actor_id || "system"}
+                    </td>
+                    <td className="px-4 py-3 capitalize text-[#57534E]">{log.actor_role}</td>
+                    <td className="px-4 py-3 font-medium text-[#1C1917]">{log.action}</td>
+                    <td className="px-4 py-3 font-mono text-[11.5px] text-[#57534E]">
+                      {log.target_type}:{log.target_id}
+                    </td>
+                    <td className="px-6 py-3">
+                      <span className={log.pii_masked ? "rw-badge rw-badge-success" : "rw-badge"}>
+                        {log.pii_masked ? "Masked" : "N/A"}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+      )}
+
+      {/* === TAB: MCP HUB === */}
+      {tab === "mcp" && (
+        <section className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+          {connectors.map((c) => {
+            const Icon = CONNECTOR_ICONS[c.connector] || GitBranch;
+            const badgeClass =
+              c.mode === "live"
+                ? "rw-badge rw-badge-success"
+                : c.mode === "simulated"
+                  ? "rw-badge rw-badge-warning"
+                  : "rw-badge";
+            const modeLabel =
+              c.mode === "plugin_ready" ? "Plugin Ready" : c.mode;
+            return (
+              <div key={c.connector} className="rw-card space-y-3">
+                <div className="flex items-start justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#E7E5E4] bg-[#FAFAF9]">
+                      <Icon className="h-4 w-4 text-[#1C1917]" />
+                    </div>
+                    <div>
+                      <div className="text-[14px] font-semibold capitalize text-[#1C1917]">
+                        {c.connector}
+                      </div>
+                      <div className="text-[11px] font-mono text-[#78716C]">{c.access}</div>
+                    </div>
+                  </div>
+                  <span className={badgeClass}>{modeLabel}</span>
+                </div>
+                <p className="text-[12.5px] text-[#57534E]">{c.description}</p>
+              </div>
+            );
+          })}
+        </section>
+      )}
+
+      {/* === TAB: JOURNEY BUILDER === */}
+      {tab === "builder" && (
+        <section className="rw-card max-w-2xl space-y-4">
+          <div>
+            <h2 className="text-[16px] font-semibold text-[#1C1917]">
+              Live Journey Builder
+            </h2>
+            <p className="text-[12.5px] text-[#78716C]">
+              Add a new task template and automatically assign it to matching joiners in real time.
+            </p>
+          </div>
+          <form onSubmit={handleCreateTemplate} className="space-y-4">
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+                <span>Task Key (snake_case)</span>
+                <input
+                  required
+                  value={taskKey}
+                  onChange={(e) => setTaskKey(e.target.value)}
+                  className="rw-input w-full font-mono"
+                />
+              </label>
+              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+                <span>Target Role</span>
+                <input
+                  required
+                  value={targetRole}
+                  onChange={(e) => setTargetRole(e.target.value)}
+                  placeholder="all or Product Engineer"
+                  className="rw-input w-full"
+                />
+              </label>
+            </div>
+
+            <label className="block space-y-1 text-[12px] font-medium text-[#57534E]">
+              <span>Title</span>
+              <input
+                required
+                value={title}
+                onChange={(e) => setTitle(e.target.value)}
+                className="rw-input w-full"
+              />
+            </label>
+
+            <label className="block space-y-1 text-[12px] font-medium text-[#57534E]">
+              <span>Description</span>
+              <textarea
+                required
+                rows={2}
+                value={description}
+                onChange={(e) => setDescription(e.target.value)}
+                className="rw-input w-full resize-none"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+                <span>Phase</span>
+                <select
+                  value={phase}
+                  onChange={(e) => setPhase(e.target.value as Phase)}
+                  className="rw-input w-full"
+                >
+                  <option value="pre_joining">Pre-Joining</option>
+                  <option value="onboarding">Day 1–30</option>
+                  <option value="post_onboarding">Day 30–90</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+                <span>Pillar</span>
+                <select
+                  value={pillar}
+                  onChange={(e) => setPillar(e.target.value as Pillar)}
+                  className="rw-input w-full"
+                >
+                  <option value="understand">Understand</option>
+                  <option value="connect">Connect</option>
+                  <option value="build">Build</option>
+                  <option value="contribute">Contribute</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+                <span>Owner</span>
+                <select
+                  value={ownerType}
+                  onChange={(e) => setOwnerType(e.target.value as OwnerType)}
+                  className="rw-input w-full"
+                >
+                  <option value="joiner">Joiner</option>
+                  <option value="manager">Manager</option>
+                  <option value="hr">HR</option>
+                  <option value="it">IT</option>
+                </select>
+              </label>
+              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+                <span>SLA Days</span>
+                <input
+                  type="number"
+                  value={slaDays}
+                  onChange={(e) => setSlaDays(Number(e.target.value))}
+                  className="rw-input w-full rw-tabular"
+                />
+              </label>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-6">
+              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+                <span>Timeline Label</span>
+                <input
+                  value={timelineLabel}
+                  onChange={(e) => setTimelineLabel(e.target.value)}
+                  className="rw-input w-40"
+                />
+              </label>
+              <label className="flex items-center gap-2 pt-4 text-[13px] text-[#57534E]">
+                <input
+                  type="checkbox"
+                  checked={isCompliance}
+                  onChange={(e) => setIsCompliance(e.target.checked)}
+                />
+                Compliance Lock Task
+              </label>
+              <label className="flex items-center gap-2 pt-4 text-[13px] text-[#57534E]">
+                <input
+                  type="checkbox"
+                  checked={isFirstWin}
+                  onChange={(e) => setIsFirstWin(e.target.checked)}
+                />
+                First Real Win
+              </label>
+            </div>
+
+            <button type="submit" disabled={creatingTpl} className="rw-btn-primary">
+              <Plus className="h-3.5 w-3.5" />
+              {creatingTpl ? "Assigning…" : "Add & Auto-Assign Task"}
+            </button>
+          </form>
+        </section>
+      )}
+    </div>
+  );
+}
+

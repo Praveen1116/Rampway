@@ -1,11 +1,149 @@
+import { useCallback, useEffect, useState } from "react";
+import { AlertTriangle, CheckCircle2, X } from "lucide-react";
+import { ApiError, api } from "./api";
+import { CopilotDrawer } from "./components/CopilotDrawer";
+import { HRView } from "./components/HRView";
+import { JoinerView } from "./components/JoinerView";
+import { ManagerView } from "./components/ManagerView";
+import { TopBar } from "./components/TopBar";
+import type { Employee, ToastMessage } from "./types";
+
 export function App() {
+  const [demoUsers, setDemoUsers] = useState<Employee[]>([]);
+  const [currentUserId, setCurrentUserId] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  const [bootError, setBootError] = useState<string | null>(null);
+  const [copilotOpen, setCopilotOpen] = useState(false);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+
+  const addToast = useCallback((kind: ToastMessage["kind"], text: string) => {
+    const id = Date.now() + Math.floor(Math.random() * 1000);
+    setToasts((prev) => [...prev.slice(-2), { id, kind, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4000);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    (async () => {
+      setLoading(true);
+      setBootError(null);
+      try {
+        const users = await api.getDemoUsers();
+        if (!active) return;
+        setDemoUsers(users);
+        // Default to HR Lead (Ananya) or first available user
+        const defaultUser = users.find((u) => u.id === "hr_ananya") || users[0] || null;
+        setCurrentUserId(defaultUser ? defaultUser.id : null);
+      } catch (err) {
+        if (!active) return;
+        const msg =
+          err instanceof ApiError
+            ? err.message
+            : "Could not load Rampway demo users from backend.";
+        setBootError(msg);
+      } finally {
+        if (active) setLoading(false);
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const currentUser = demoUsers.find((u) => u.id === currentUserId) || null;
+
   return (
-    <main className="ready-screen">
-      <div className="ready-card">
-        <span className="status-dot" aria-hidden="true" />
-        <h1>Rampway — Ready</h1>
-      </div>
-    </main>
+    <div className="min-h-screen bg-[#FAFAF9] text-[#1C1917]">
+      <TopBar
+        demoUsers={demoUsers}
+        currentUser={currentUser}
+        onSwitchUser={(id) => {
+          setCurrentUserId(id);
+          setCopilotOpen(false);
+        }}
+        onOpenCopilot={() => setCopilotOpen(true)}
+      />
+
+      <main className="mx-auto max-w-[1280px] px-6 py-8">
+        {loading && (
+          <div className="rw-card text-[13px] text-[#78716C]">Loading Rampway…</div>
+        )}
+
+        {!loading && bootError && (
+          <div className="rw-card border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]">
+            <div className="flex items-start gap-3">
+              <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+              <div className="space-y-1">
+                <div className="font-semibold">Backend Connection Unavailable</div>
+                <p className="text-[13px]">{bootError}</p>
+                <p className="font-mono text-[12px] text-[#7F1D1D]">
+                  Start FastAPI: .venv/bin/uvicorn backend.main:app --reload --port 8000
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {!loading && !bootError && currentUser && (
+          <>
+            {currentUser.role_type === "joiner" && (
+              <JoinerView currentUser={currentUser} onToast={addToast} />
+            )}
+            {currentUser.role_type === "manager" && (
+              <ManagerView currentUser={currentUser} onToast={addToast} />
+            )}
+            {currentUser.role_type === "hr" && (
+              <HRView currentUser={currentUser} onToast={addToast} />
+            )}
+          </>
+        )}
+      </main>
+
+      <CopilotDrawer
+        open={copilotOpen}
+        currentUser={currentUser}
+        onClose={() => setCopilotOpen(false)}
+      />
+
+      {/* Clean non-intrusive toast stack */}
+      {toasts.length > 0 && (
+        <div className="fixed bottom-5 right-5 z-50 flex w-full max-w-sm flex-col gap-2">
+          {toasts.map((t) => {
+            const cls =
+              t.kind === "success"
+                ? "border-[#D9F99D] bg-[#F7FEE7] text-[#3F6212]"
+                : t.kind === "warning"
+                  ? "border-[#FDE68A] bg-[#FFFBEB] text-[#92400E]"
+                  : t.kind === "danger"
+                    ? "border-[#FECACA] bg-[#FEF2F2] text-[#991B1B]"
+                    : "border-[#E7E5E4] bg-[#FFFFFF] text-[#1C1917]";
+            return (
+              <div
+                key={t.id}
+                className={`flex items-center justify-between gap-3 rounded-lg border px-4 py-2.5 text-[12.5px] font-medium ${cls}`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  {t.kind === "success" && <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />}
+                  {(t.kind === "warning" || t.kind === "danger") && (
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  )}
+                  <span className="truncate">{t.text}</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setToasts((prev) => prev.filter((x) => x.id !== t.id))}
+                  aria-label="Dismiss notification"
+                  className="shrink-0 opacity-70 hover:opacity-100"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
   );
 }
-

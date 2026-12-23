@@ -1,0 +1,207 @@
+import { useState } from "react";
+import { AlertTriangle, Eye, EyeOff, Send, X } from "lucide-react";
+import { ApiError, api } from "../api";
+import type { CopilotResponse, Employee, RoleType } from "../types";
+
+interface CopilotDrawerProps {
+  open: boolean;
+  currentUser: Employee | null;
+  onClose: () => void;
+}
+
+const QUICK_PROMPTS: Record<RoleType, string[]> = {
+  joiner: [
+    "What should I complete this week?",
+    "What are the Day-1 office timings and dress code?",
+    "When does sensitive system access unlock?",
+    "How do Snapdeal, Unicommerce, and Stellaro connect?",
+  ],
+  manager: [
+    "Who needs my attention right now?",
+    "What is the IT access SLA for GitHub and Jira?",
+    "What is the POSH Week-1 mandate?",
+  ],
+  hr: [
+    "Where are the onboarding bottlenecks?",
+    "What is the official IC/POSH reporting contact?",
+    "How do I file a POSH complaint?",
+  ],
+};
+
+interface MessageEntry {
+  id: number;
+  question: string;
+  response: CopilotResponse;
+}
+
+export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps) {
+  const [input, setInput] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const [history, setHistory] = useState<MessageEntry[]>([]);
+  const [expandedPromptId, setExpandedPromptId] = useState<number | null>(null);
+
+  if (!open || !currentUser) return null;
+
+  const chips = QUICK_PROMPTS[currentUser.role_type] || QUICK_PROMPTS.joiner;
+
+  const ask = async (questionText: string) => {
+    const q = questionText.trim();
+    if (!q || loading) return;
+    setLoading(true);
+    setError(null);
+    try {
+      const res = await api.askCopilot(
+        {
+          question: q,
+          employee_id: currentUser.role_type === "joiner" ? currentUser.id : null,
+        },
+        currentUser.id
+      );
+      setHistory((prev) => [{ id: Date.now(), question: q, response: res }, ...prev]);
+      setInput("");
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Copilot request failed";
+      setError(msg);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    void ask(input);
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-[#1C1917]/25" role="dialog" aria-modal="true" aria-label="Rampway Copilot">
+      <div className="flex h-full w-full max-w-[460px] flex-col border-l border-[#E7E5E4] bg-[#FFFFFF]">
+        {/* Header */}
+        <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
+          <div>
+            <h2 className="text-[15px] font-semibold text-[#1C1917]">Rampway Copilot</h2>
+            <p className="text-[12px] text-[#78716C]">
+              Grounded in 5 policy PDFs · Viewing as {currentUser.name} ({currentUser.role_type})
+            </p>
+          </div>
+          <button type="button" onClick={onClose} className="rw-btn-ghost p-1.5" aria-label="Close Copilot">
+            <X className="h-4 w-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="flex-1 overflow-y-auto p-6 space-y-5">
+          {/* Quick Prompts */}
+          <div className="space-y-2">
+            <div className="text-[11.5px] font-medium uppercase tracking-[0.04em] text-[#78716C]">
+              Suggested prompts
+            </div>
+            <div className="flex flex-wrap gap-2">
+              {chips.map((prompt) => (
+                <button
+                  key={prompt}
+                  type="button"
+                  disabled={loading}
+                  onClick={() => ask(prompt)}
+                  className="rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] px-3 py-1.5 text-left text-[12px] text-[#57534E] hover:border-[#D6D3D1] hover:text-[#1C1917]"
+                >
+                  {prompt}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {error && (
+            <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[12.5px] text-[#991B1B]">
+              {error}
+            </div>
+          )}
+
+          {loading && (
+            <div className="rounded-xl border border-[#E7E5E4] bg-[#FAFAF9] px-4 py-3 text-[12.5px] text-[#78716C]">
+              Searching policy PDFs with Hybrid RAG…
+            </div>
+          )}
+
+          {/* Conversation entries */}
+          {history.map((entry) => {
+            const { response } = entry;
+            const showPrompt = expandedPromptId === entry.id;
+            return (
+              <div key={entry.id} className="space-y-3 rounded-xl border border-[#E7E5E4] p-4">
+                <div className="text-[12.5px] font-medium text-[#1C1917]">{entry.question}</div>
+
+                {response.safety_escalated && (
+                  <div className="flex items-start gap-2.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[12px] text-[#991B1B]">
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                    <div>
+                      <div className="font-semibold">Direct HR / IC Safety Escalation</div>
+                      <div>LLM advice bypassed by safety guardrail. Contact IC directly.</div>
+                    </div>
+                  </div>
+                )}
+
+                <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-[#57534E]">
+                  {response.answer}
+                </p>
+
+                <div className="flex flex-wrap items-center gap-1.5 border-t border-[#E7E5E4] pt-3">
+                  <span
+                    className={
+                      response.safety_escalated
+                        ? "rw-badge rw-badge-danger"
+                        : response.mode === "groq_live"
+                          ? "rw-badge rw-badge-success"
+                          : "rw-badge"
+                    }
+                  >
+                    {response.mode}
+                  </span>
+                  {response.citations.map((c, idx) => (
+                    <span key={idx} className="rw-badge rw-tabular">
+                      {c.source_file} · p.{c.page}
+                    </span>
+                  ))}
+                  {!response.safety_escalated && (
+                    <button
+                      type="button"
+                      onClick={() => setExpandedPromptId(showPrompt ? null : entry.id)}
+                      className="ml-auto inline-flex items-center gap-1 text-[11.5px] font-medium text-[#57534E] hover:text-[#1C1917]"
+                    >
+                      {showPrompt ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      {showPrompt ? "Hide Masked Prompt" : "View Masked Prompt"}
+                    </button>
+                  )}
+                </div>
+
+                {showPrompt && !response.safety_escalated && (
+                  <pre className="whitespace-pre-wrap rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-3 font-mono text-[11px] text-[#57534E]">
+                    {response.masked_prompt_preview}
+                  </pre>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Input */}
+        <form onSubmit={handleSubmit} className="border-t border-[#E7E5E4] bg-[#FAFAF9] p-4">
+          <div className="flex items-center gap-2">
+            <input
+              type="text"
+              value={input}
+              onChange={(e) => setInput(e.target.value)}
+              placeholder="Ask about policies, SLAs, or your tasks…"
+              className="rw-input flex-1 bg-[#FFFFFF]"
+            />
+            <button type="submit" disabled={loading || !input.trim()} className="rw-btn-primary">
+              <Send className="h-3.5 w-3.5" />
+              Ask
+            </button>
+          </div>
+        </form>
+      </div>
+    </div>
+  );
+}
+

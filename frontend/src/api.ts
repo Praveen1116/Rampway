@@ -1,0 +1,163 @@
+import type {
+  AIReview,
+  ActionQueueItem,
+  AuditLog,
+  BundledDigest,
+  CopilotResponse,
+  DSARExport,
+  Dashboard,
+  Employee,
+  EmployeeSummary,
+  HROverview,
+  MCPConnector,
+  NotionSyncResult,
+  Survey,
+  SurveyType,
+  TaskStatus,
+  TaskTemplateCreateInput,
+} from "./types";
+
+export const API_BASE_URL = (import.meta.env.VITE_API_URL as string | undefined) || "http://localhost:8000";
+
+export class ApiError extends Error {
+  status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
+export async function apiFetch<T>(
+  path: string,
+  options: RequestInit & { userId?: string } = {}
+): Promise<T> {
+  const { userId, headers, ...rest } = options;
+  const reqHeaders: Record<string, string> = {
+    "Content-Type": "application/json",
+    ...(headers as Record<string, string> | undefined),
+  };
+  if (userId) {
+    reqHeaders["x-demo-user-id"] = userId;
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${API_BASE_URL}${path}`, {
+      ...rest,
+      headers: reqHeaders,
+    });
+  } catch {
+    throw new ApiError(0, `Cannot reach backend at ${API_BASE_URL}. Is FastAPI running?`);
+  }
+
+  if (!res.ok) {
+    let message = `Request failed (${res.status})`;
+    try {
+      const body = await res.json();
+      if (body?.detail) {
+        message = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+      }
+    } catch {
+      // Keep default message
+    }
+    throw new ApiError(res.status, message);
+  }
+
+  return res.json() as Promise<T>;
+}
+
+export const api = {
+  getDemoUsers: () => apiFetch<Employee[]>("/api/demo-users"),
+
+  getEmployees: (userId: string) =>
+    apiFetch<EmployeeSummary[]>("/api/employees", { userId }),
+
+  getDashboard: (employeeId: string, userId: string) =>
+    apiFetch<Dashboard>(`/api/employees/${employeeId}/dashboard`, { userId }),
+
+  patchTask: (
+    taskId: number,
+    payload: { status?: TaskStatus; feedback_note?: string },
+    userId: string
+  ) =>
+    apiFetch<Dashboard>(`/api/tasks/${taskId}`, {
+      method: "PATCH",
+      userId,
+      body: JSON.stringify(payload),
+    }),
+
+  submitSurvey: (
+    payload: { employee_id?: string; survey_type: SurveyType; score: number; comment?: string },
+    userId: string
+  ) =>
+    apiFetch<Survey>("/api/surveys", {
+      method: "POST",
+      userId,
+      body: JSON.stringify(payload),
+    }),
+
+  exportMyData: (employeeId: string, userId: string) =>
+    apiFetch<DSARExport>(`/api/employees/${employeeId}/my-data`, { userId }),
+
+  getHROverview: (userId: string) =>
+    apiFetch<HROverview>("/api/hr/overview", { userId }),
+
+  getAuditLogs: (userId: string) =>
+    apiFetch<AuditLog[]>("/api/hr/audit-logs", { userId }),
+
+  createTaskTemplate: (payload: TaskTemplateCreateInput, userId: string) =>
+    apiFetch<{
+      task_key: string;
+      title: string;
+      target_role: string;
+      assigned_employee_ids: string[];
+    }>("/api/tasks/template", {
+      method: "POST",
+      userId,
+      body: JSON.stringify(payload),
+    }),
+
+  runAIReview: (employeeId: string, userId: string) =>
+    apiFetch<AIReview>(`/api/ai/review/${employeeId}`, {
+      method: "POST",
+      userId,
+    }),
+
+  runBundledDigest: (managerId: string, userId: string) =>
+    apiFetch<BundledDigest>(`/api/ai/digest/${managerId}`, {
+      method: "POST",
+      userId,
+    }),
+
+  askCopilot: (payload: { question: string; employee_id?: string | null }, userId: string) =>
+    apiFetch<CopilotResponse>("/api/ai/copilot", {
+      method: "POST",
+      userId,
+      body: JSON.stringify(payload),
+    }),
+
+  getActionQueue: (userId: string) =>
+    apiFetch<ActionQueueItem[]>("/api/action-queue", { userId }),
+
+  approveAction: (actionId: number, userId: string) =>
+    apiFetch<{ action: ActionQueueItem; mcp_result: { status: string; error: string | null } }>(
+      `/api/action-queue/${actionId}/approve`,
+      { method: "POST", userId }
+    ),
+
+  dismissAction: (actionId: number, userId: string) =>
+    apiFetch<{ action: ActionQueueItem }>(`/api/action-queue/${actionId}/dismiss`, {
+      method: "POST",
+      userId,
+    }),
+
+  syncBriefToNotion: (employeeId: string, userId: string) =>
+    apiFetch<NotionSyncResult>(`/api/briefs/${employeeId}/sync-notion`, {
+      method: "POST",
+      userId,
+    }),
+
+  getMCPStatus: () => apiFetch<MCPConnector[]>("/api/mcp/status"),
+};
+
