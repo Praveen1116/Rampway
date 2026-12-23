@@ -1,0 +1,496 @@
+"""AI, Hybrid RAG, Action Queue, and MCP connector REST endpoints."""
+
+import json
+import re
+from datetime import datetime
+from typing import Any, Optional
+
+from fastapi import APIRouter, Depends, HTTPException, status
+from pydantic import BaseModel, Field
+from sqlalchemy.orm import Session
+
+from backend.agents import _resolve_employee, run_bundled_manager_digest, run_employee_review
+from backend.db import get_db
+from backend.llm import call_groq_text
+from backend.mcp_clients import (
+    get_mcp_registry_status,
+    send_approved_email,
+    sync_brief_to_notion,
+)
+from backend.models import (
+    ActionQueueItem,
+    ActivityEvent,
+    Employee,
+    EmployeeTask,
+    Survey,
+    TaskTemplate,
+    utcnow,
+)
+from backend.rag import hybrid_search
+from backend.routes import (
+    _append_audit,
+    _assert_can_view_employee,
+    _require_hr,
+    get_current_user,
+)
+from backend.scoring import build_task_items, compute_employee_metrics
+
+ai_router = APIRouter(prefix="/api")
+
+_POSH_ESCALATION_RE = re.compile(
+    r"\b(harass(?:ment|ed|ing)?|sexual(?:ly)?\s+harass|assault(?:ed)?|molest(?:ed|ation)?|"
+    r"grop(?:e|ed|ing)|abuse(?:d)?|retaliat(?:e|ion|ed)|"
+    r"(?:file|filing|raise|report|lodge|submit)\b.*\b(?:posh|ic|complaint))\b",
+    re.IGNORECASE,
+)
+
+
+class CopilotRequest(BaseModel):
+    question: str = Field(..., min_length=2, max_length=1000)
+    employee_id: Optional[str] = None
+
+
+class ActionQueueOut(BaseModel):
+    id: int
+    target_owner_id: str
+    target_owner_name: Optional[str] = None
+    target_owner_email: Optional[str] = None
+    target_role: str
+    priority: str
+    bundled_employee_ids: list[str]
+    subject: str
+    draft_body: str
+    status: str
+    outcome_note: Optional[str] = None
+    created_at: datetime
+    resolved_at: Optional[datetime] = None
+
+
+def _serialize_action(item: ActionQueueItem, emp_map: dict[str, Employee]) -> dict[str, Any]:
+    owner = emp_map.get(item.target_owner_id)
+    try:
+        bundled = json.loads(item.bundled_employee_ids_json or "[]")
+    except json.JSONDecodeError:
+        bundled = []
+    return ActionQueueOut(
+        id=item.id,
+        target_owner_id=item.target_owner_id,
+        target_owner_name=owner.name if owner else None,
+        target_owner_email=owner.email if owner else None,
+        target_role=item.target_role,
+        priority=item.priority,
+        bundled_employee_ids=bundled,
+        subject=item.subject,
+        draft_body=item.draft_body,
+        status=item.status,
+        outcome_note=item.outcome_note,
+        created_at=item.created_at,
+        resolved_at=item.resolved_at,
+    ).model_dump(mode="json")
+
+
+def _get_employee_or_404(db: Session, employee_id: str) -> Employee:
+    try:
+        return _resolve_employee(db, employee_id)
+    except ValueError:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found")
+
+
+def _assert_hr_or_manager(actor: Employee, target: Employee) -> None:
+    if actor.role_type == "hr":
+        return
+    if actor.role_type == "manager" and target.manager_id == actor.id:
+        return
+    raise HTTPException(
+        status_code=status.HTTP_403_FORBIDDEN,
+        detail="Only HR or the employee's hiring manager can perform this action",
+    )
+
+
+def _dedupe_citations(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[str, int]] = set()
+    citations: list[dict[str, Any]] = []
+    for h in hits:
+        key = (str(h["source_file"]), int(h["page"]))
+        if key not in seen:
+            seen.add(key)
+            citations.append({"source_file": key[0], "page": key[1]})
+    return citations
+
+
+@ai_router.post("/ai/review/{employee_id}")
+def trigger_employee_review(
+    employee_id: str,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    emp = _get_employee_or_404(db, employee_id)
+    _assert_hr_or_manager(user, emp)
+
+    result = run_employee_review(emp.id, db)
+
+    target_owner_id = emp.manager_id or user.id
+    target_owner = db.get(Employee, target_owner_id)
+    action = ActionQueueItem(
+        target_owner_id=target_owner_id,
+        target_role=target_owner.role_type if target_owner else "manager",
+        priority=result["draft_email"]["priority"],
+        bundled_employee_ids_json=json.dumps([emp.id]),
+        subject=result["draft_email"]["subject"],
+        draft_body=result["draft_email"]["body"],
+        status="pending_approval",
+    )
+    db.add(action)
+    db.flush()
+
+    _append_audit(
+        db,
+        actor=user,
+        action="ai_review_generated",
+        target_type="employee",
+        target_id=emp.id,
+        pii_masked=True,
+        details={
+            "action_id": action.id,
+            "mode": result["mode"],
+            "risk_level": result["risk_level"],
+            "primary_blocker_owner": result["primary_blocker_owner"],
+        },
+    )
+    db.commit()
+    return {**result, "action_id": action.id}
+
+
+@ai_router.post("/ai/digest/{manager_id}")
+def trigger_manager_digest(
+    manager_id: str,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    mgr = _get_employee_or_404(db, manager_id)
+    if mgr.role_type not in ("manager", "hr"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Target employee is not a manager or HR lead",
+        )
+
+    digest = run_bundled_manager_digest(mgr.id, db)
+
+    action = ActionQueueItem(
+        target_owner_id=mgr.id,
+        target_role=mgr.role_type,
+        priority=digest["draft_email"]["priority"],
+        bundled_employee_ids_json=json.dumps(digest["bundled_employee_ids"]),
+        subject=digest["draft_email"]["subject"],
+        draft_body=digest["draft_email"]["body"],
+        status="pending_approval",
+    )
+    db.add(action)
+    db.flush()
+
+    _append_audit(
+        db,
+        actor=user,
+        action="ai_digest_generated",
+        target_type="manager",
+        target_id=mgr.id,
+        pii_masked=True,
+        details={
+            "action_id": action.id,
+            "mode": digest["mode"],
+            "priority": digest["draft_email"]["priority"],
+            "bundled_employee_ids": digest["bundled_employee_ids"],
+        },
+    )
+    db.commit()
+    return {**digest, "action_id": action.id}
+
+
+@ai_router.post("/ai/copilot")
+def copilot_qa(
+    payload: CopilotRequest,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    question = payload.question.strip()
+
+    # Optional scoped employee context (with RBAC)
+    context_emp: Optional[Employee] = None
+    if payload.employee_id:
+        context_emp = _get_employee_or_404(db, payload.employee_id)
+        _assert_can_view_employee(user, context_emp)
+    elif user.role_type == "joiner":
+        context_emp = user
+
+    # Hard safety guardrail: NEVER use LLM advice for harassment/assault/POSH complaints
+    if _POSH_ESCALATION_RE.search(question):
+        hits = hybrid_search("POSH IC reporting email helpline confidential", limit=2)
+        citations = _dedupe_citations(hits) or [
+            {"source_file": "02_posh_and_pii_policy.pdf", "page": 1},
+            {"source_file": "05_support_directory.pdf", "page": 1},
+        ]
+        answer = (
+            "Please contact HR / the Internal Committee (IC) directly — this assistant cannot advise on "
+            "harassment, assault, or formal POSH complaints.\n\n"
+            "Official Demo IC / POSH Contacts:\n"
+            "• Email: ic.posh-demo@acevector.example\n"
+            "• Confidential Helpline: +91-000-000-0199\n"
+            "• In-person: Ask your People Partner for a private IC introduction or drop a sealed note "
+            "at the HR IC box (Floor 4, Quiet Corridor)."
+        )
+        _append_audit(
+            db,
+            actor=user,
+            action="copilot_safety_escalation",
+            target_type="copilot",
+            target_id=user.id,
+            pii_masked=True,
+            details={"reason": "posh_or_safety_keyword"},
+        )
+        db.commit()
+        return {
+            "answer": answer,
+            "citations": citations,
+            "mode": "safety_escalation",
+            "pii_masked": False,
+            "masked_prompt_preview": "[SKIPPED_LLM — DIRECT_IC_ESCALATION]",
+            "safety_escalated": True,
+        }
+
+    # Normal grounded RAG + role-aware Copilot flow
+    hits = hybrid_search(question, limit=3)
+    citations = _dedupe_citations(hits)
+    policy_snippets = "\n".join(
+        f"[{h['source_file']} p.{h['page']}] {h['text'][:350]}" for h in hits
+    ) or "No matching policy snippets found."
+
+    role_context = f"User role: {user.role_type} ({user.name})."
+    known_names = [e.name for e in db.query(Employee).all() if e.name]
+
+    if context_emp is not None:
+        templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
+        emp_tasks = db.query(EmployeeTask).filter_by(employee_id=context_emp.id).all()
+        surveys = db.query(Survey).filter_by(employee_id=context_emp.id).all()
+        metrics = compute_employee_metrics(context_emp, emp_tasks, templates_by_key, surveys)
+        items = build_task_items(emp_tasks, templates_by_key)
+        pending = [t.title for t in items if t.status != "completed"][:4]
+        role_context += (
+            f"\nContext employee: {context_emp.name} ({context_emp.designation}, {context_emp.entity}). "
+            f"Progress: {metrics.overall_progress_pct}%, Health: {metrics.health_score}/100, "
+            f"Sensitive access: {metrics.sensitive_access_status}. "
+            f"Top pending tasks: {', '.join(pending) or 'None'}."
+        )
+
+    def _fallback_answer(_prompt: str) -> str:
+        top = hits[0] if hits else None
+        if top:
+            clean_excerpt = top["text"].replace("\n", " ").strip()[:320]
+            return (
+                f"Based on {top['source_file']} (p.{top['page']}): {clean_excerpt}"
+            )
+        return "I couldn't find a matching policy section. Please check with HR or IT Support."
+
+    llm_res = call_groq_text(
+        system_prompt=(
+            "You are Rampway Copilot, AceVector's concise 90-day onboarding assistant. "
+            "Answer strictly using the provided policy context and role status. "
+            "Cite source filenames inline when relevant. Keep answers under 4 sentences."
+        ),
+        user_prompt=(
+            f"{role_context}\n\n"
+            f"Policy context:\n{policy_snippets}\n\n"
+            f"Question: {question}"
+        ),
+        known_names=known_names,
+        model_tier="fast",
+        fallback_fn=_fallback_answer,
+    )
+
+    return {
+        "answer": llm_res["data"],
+        "citations": citations,
+        "mode": llm_res["mode"],
+        "pii_masked": llm_res["pii_masked"],
+        "masked_prompt_preview": llm_res["masked_prompt"][:360],
+        "safety_escalated": False,
+    }
+
+
+@ai_router.get("/action-queue")
+def list_action_queue(
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> list[dict[str, Any]]:
+    if user.role_type == "joiner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Action queue is restricted to managers and HR",
+        )
+    q = db.query(ActionQueueItem)
+    if user.role_type == "manager":
+        q = q.filter_by(target_owner_id=user.id)
+    items = q.order_by(ActionQueueItem.created_at.desc(), ActionQueueItem.id.desc()).all()
+    emp_map = {e.id: e for e in db.query(Employee).all()}
+    return [_serialize_action(item, emp_map) for item in items]
+
+
+@ai_router.post("/action-queue/{action_id}/approve")
+def approve_action(
+    action_id: int,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    item = db.get(ActionQueueItem, action_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Action queue item not found")
+    if item.status != "pending_approval":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Action is already '{item.status}'",
+        )
+
+    owner = db.get(Employee, item.target_owner_id)
+    to_email = owner.email if owner else "people-ops-demo@acevector.example"
+
+    mcp_res = send_approved_email(
+        to_email=to_email,
+        subject=item.subject,
+        body=item.draft_body,
+        priority=item.priority,
+        approved=True,
+    )
+
+    item.status = "approved"
+    item.resolved_at = utcnow()
+    note = f"mcp_status={mcp_res['status']}"
+    if mcp_res.get("error"):
+        note += f" | error={mcp_res['error']}"
+    item.outcome_note = note
+
+    _append_audit(
+        db,
+        actor=user,
+        action="action_approved_and_sent",
+        target_type="action_queue",
+        target_id=str(item.id),
+        pii_masked=True,
+        details={
+            "target_owner_id": item.target_owner_id,
+            "priority": item.priority,
+            "mcp_status": mcp_res["status"],
+        },
+    )
+    db.commit()
+    emp_map = {e.id: e for e in db.query(Employee).all()}
+    return {"action": _serialize_action(item, emp_map), "mcp_result": mcp_res}
+
+
+@ai_router.post("/action-queue/{action_id}/dismiss")
+def dismiss_action(
+    action_id: int,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    item = db.get(ActionQueueItem, action_id)
+    if item is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Action queue item not found")
+    if item.status != "pending_approval":
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Action is already '{item.status}'",
+        )
+
+    item.status = "dismissed"
+    item.resolved_at = utcnow()
+    item.outcome_note = f"Dismissed by {user.name}"
+
+    _append_audit(
+        db,
+        actor=user,
+        action="action_dismissed",
+        target_type="action_queue",
+        target_id=str(item.id),
+        pii_masked=True,
+        details={"target_owner_id": item.target_owner_id},
+    )
+    db.commit()
+    emp_map = {e.id: e for e in db.query(Employee).all()}
+    return {"action": _serialize_action(item, emp_map)}
+
+
+@ai_router.post("/briefs/{employee_id}/sync-notion")
+def sync_living_brief_to_notion(
+    employee_id: str,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    emp = _get_employee_or_404(db, employee_id)
+    _assert_hr_or_manager(user, emp)
+
+    templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
+    emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
+    surveys = (
+        db.query(Survey)
+        .filter_by(employee_id=emp.id)
+        .order_by(Survey.submitted_at.desc())
+        .all()
+    )
+    events = (
+        db.query(ActivityEvent)
+        .filter_by(employee_id=emp.id)
+        .order_by(ActivityEvent.created_at.desc())
+        .limit(5)
+        .all()
+    )
+
+    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys)
+    items = build_task_items(emp_tasks, templates_by_key)
+
+    completed_titles = [t.title for t in items if t.status == "completed"][-5:]
+    pending_titles = [
+        f"{t.title} ({t.owner_type}, {t.status}"
+        + (f", overdue {t.overdue_days}d" if t.overdue_days else "")
+        + ")"
+        for t in items
+        if t.status != "completed"
+    ][:6]
+
+    title = f"Rampway 30/90 Living Brief — {emp.name} ({emp.entity})"
+    sections: dict[str, Any] = {
+        "Snapshot": (
+            f"{emp.designation}, {emp.department} ({emp.entity}) | "
+            f"Progress: {metrics.overall_progress_pct}% | "
+            f"Joiner Output: {metrics.joiner_output_pct}% | Company Delivery: {metrics.company_delivery_pct}% | "
+            f"Health: {metrics.health_score}/100 | Access: {metrics.sensitive_access_status}"
+        ),
+        "Risk Signals & Blockers": metrics.risk_signals or ["No active risk signals."],
+        "Recent Completed Milestones": completed_titles or ["No milestones completed yet."],
+        "Upcoming / Pending Tasks": pending_titles or ["All onboarding tasks completed."],
+        "Experience Surveys": [
+            f"{s.survey_type}: {s.score}/5 — {s.comment or 'No comment'}" for s in surveys
+        ] or ["No surveys submitted yet."],
+        "Recent Activity": [e.title for e in events] or ["No recent activity."],
+    }
+
+    notion_res = sync_brief_to_notion(title=title, sections=sections, approved=True)
+
+    _append_audit(
+        db,
+        actor=user,
+        action="notion_brief_synced",
+        target_type="employee",
+        target_id=emp.id,
+        pii_masked=True,
+        details={"mcp_status": notion_res["status"], "title": title},
+    )
+    db.commit()
+    return notion_res
+
+
+@ai_router.get("/mcp/status")
+def mcp_status() -> list[dict[str, str]]:
+    return get_mcp_registry_status()
+
