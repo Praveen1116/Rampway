@@ -44,6 +44,8 @@ import type {
 interface HRViewProps {
   currentUser: Employee;
   onToast: (kind: ToastMessage["kind"], text: string) => void;
+  onDataChanged: () => void;
+  tabRequest?: { tab: "queue"; seq: number } | null;
 }
 
 type HRTab = "overview" | "queue" | "audit" | "mcp" | "builder";
@@ -152,7 +154,7 @@ const ROLE_PRESETS: Record<string, RolePreset> = {
   },
 };
 
-export function HRView({ currentUser, onToast }: HRViewProps) {
+export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRViewProps) {
   const [tab, setTab] = useState<HRTab>("overview");
   const [overview, setOverview] = useState<HROverview | null>(null);
   const [queue, setQueue] = useState<ActionQueueItem[]>([]);
@@ -211,6 +213,12 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
     void loadAll();
   }, [currentUser.id]);
 
+  useEffect(() => {
+    if (tabRequest?.tab) {
+      setTab(tabRequest.tab);
+    }
+  }, [tabRequest]);
+
   const handleRunReview = async (empId: string) => {
     setBusyId(`rev:${empId}`);
     try {
@@ -218,6 +226,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
       setActiveReview(res);
       onToast("success", `AI Review queued (#${res.action_id}) · ${res.risk_level}`);
       await loadAll();
+      onDataChanged();
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Review failed";
       onToast("danger", msg);
@@ -233,6 +242,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
       setActiveDigest(res);
       onToast("success", `Bundled digest queued for ${res.manager_name} (${res.email_count} email)`);
       await loadAll();
+      onDataChanged();
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Digest failed";
       onToast("danger", msg);
@@ -274,6 +284,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
       } else {
         onToast("success", res.message || `Nudge queued for ${empName}`);
         await loadAll();
+        onDataChanged();
       }
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Nudge failed";
@@ -289,6 +300,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
       const res = await api.approveAction(actionId, currentUser.id);
       onToast("success", `Action #${actionId} approved · Email MCP: ${res.mcp_result.status}`);
       await loadAll();
+      onDataChanged();
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Approve failed";
       onToast("danger", msg);
@@ -303,6 +315,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
       await api.dismissAction(actionId, currentUser.id);
       onToast("neutral", `Action #${actionId} dismissed`);
       await loadAll();
+      onDataChanged();
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Dismiss failed";
       onToast("danger", msg);

@@ -1,11 +1,15 @@
 import { MessageSquare, Shield } from "lucide-react";
 import type { Employee } from "../types";
+import { DueNotifications } from "./DueNotifications";
 
 interface TopBarProps {
   demoUsers: Employee[];
   currentUser: Employee | null;
+  refreshTick: number;
   onSwitchUser: (userId: string) => void;
   onOpenCopilot: () => void;
+  onPlanWithCopilot: (promptText: string) => void;
+  onOpenActionQueue: () => void;
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -17,8 +21,11 @@ const ROLE_LABELS: Record<string, string> = {
 export function TopBar({
   demoUsers,
   currentUser,
+  refreshTick,
   onSwitchUser,
   onOpenCopilot,
+  onPlanWithCopilot,
+  onOpenActionQueue,
 }: TopBarProps) {
   const hrUsers = demoUsers.filter((u) => u.role_type === "hr");
   const managerUsers = demoUsers.filter((u) => u.role_type === "manager");
@@ -82,6 +89,14 @@ export function TopBar({
               </select>
             </div>
           )}
+
+          <DueNotifications
+            currentUser={currentUser}
+            refreshTick={refreshTick}
+            onOpenCopilot={onOpenCopilot}
+            onPlanWithCopilot={onPlanWithCopilot}
+            onOpenActionQueue={onOpenActionQueue}
+          />
 
           <button type="button" onClick={onOpenCopilot} className="rw-btn-ghost">
             <MessageSquare className="h-3.5 w-3.5 text-[#57534E]" />

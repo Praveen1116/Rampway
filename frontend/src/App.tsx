@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, X } from "lucide-react";
 import { ApiError, api } from "./api";
-import { CopilotDrawer } from "./components/CopilotDrawer";
+import { type CopilotAutoPrompt, CopilotDrawer } from "./components/CopilotDrawer";
 import { HRView } from "./components/HRView";
 import { JoinerView } from "./components/JoinerView";
 import { ManagerView } from "./components/ManagerView";
@@ -14,7 +14,38 @@ export function App() {
   const [loading, setLoading] = useState(true);
   const [bootError, setBootError] = useState<string | null>(null);
   const [copilotOpen, setCopilotOpen] = useState(false);
+  const [autoPrompt, setAutoPrompt] = useState<CopilotAutoPrompt | null>(null);
+  const autoPromptNonceRef = useRef(0);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [refreshTick, setRefreshTick] = useState(0);
+  const [hrTabRequest, setHrTabRequest] = useState<{ tab: "queue"; seq: number } | null>(null);
+
+  const bumpRefresh = useCallback(() => {
+    setRefreshTick((n) => n + 1);
+  }, []);
+
+  const openCopilotEmpty = useCallback(() => {
+    setAutoPrompt(null);
+    setCopilotOpen(true);
+  }, []);
+
+  const openCopilotWithPlan = useCallback(
+    (promptText: string) => {
+      if (!currentUserId) return;
+      autoPromptNonceRef.current += 1;
+      setAutoPrompt({
+        nonce: autoPromptNonceRef.current,
+        text: promptText,
+        userId: currentUserId,
+      });
+      setCopilotOpen(true);
+    },
+    [currentUserId]
+  );
+
+  const clearAutoPrompt = useCallback(() => {
+    setAutoPrompt(null);
+  }, []);
 
   const addToast = useCallback((kind: ToastMessage["kind"], text: string) => {
     const id = Date.now() + Math.floor(Math.random() * 1000);
@@ -59,11 +90,17 @@ export function App() {
       <TopBar
         demoUsers={demoUsers}
         currentUser={currentUser}
+        refreshTick={refreshTick}
         onSwitchUser={(id) => {
-          setCurrentUserId(id);
+          setAutoPrompt(null);
           setCopilotOpen(false);
+          setCurrentUserId(id);
         }}
-        onOpenCopilot={() => setCopilotOpen(true)}
+        onOpenCopilot={openCopilotEmpty}
+        onPlanWithCopilot={openCopilotWithPlan}
+        onOpenActionQueue={() => {
+          setHrTabRequest({ tab: "queue", seq: Date.now() });
+        }}
       />
 
       <main className="mx-auto max-w-[1280px] px-6 py-8">
@@ -89,13 +126,30 @@ export function App() {
         {!loading && !bootError && currentUser && (
           <>
             {currentUser.role_type === "joiner" && (
-              <JoinerView currentUser={currentUser} onToast={addToast} />
+              <JoinerView
+                currentUser={currentUser}
+                onToast={addToast}
+                onOpenCopilot={openCopilotEmpty}
+                onPlanWithCopilot={openCopilotWithPlan}
+                onDataChanged={bumpRefresh}
+              />
             )}
             {currentUser.role_type === "manager" && (
-              <ManagerView currentUser={currentUser} onToast={addToast} />
+              <ManagerView
+                currentUser={currentUser}
+                onToast={addToast}
+                onOpenCopilot={openCopilotEmpty}
+                onPlanWithCopilot={openCopilotWithPlan}
+                onDataChanged={bumpRefresh}
+              />
             )}
             {currentUser.role_type === "hr" && (
-              <HRView currentUser={currentUser} onToast={addToast} />
+              <HRView
+                currentUser={currentUser}
+                onToast={addToast}
+                onDataChanged={bumpRefresh}
+                tabRequest={hrTabRequest}
+              />
             )}
           </>
         )}
@@ -104,6 +158,8 @@ export function App() {
       <CopilotDrawer
         open={copilotOpen}
         currentUser={currentUser}
+        autoPrompt={autoPrompt}
+        onAutoPromptConsumed={clearAutoPrompt}
         onClose={() => setCopilotOpen(false)}
       />
 

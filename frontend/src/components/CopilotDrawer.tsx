@@ -1,12 +1,20 @@
-import { useState } from "react";
-import { AlertTriangle, Eye, EyeOff, Send, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { AlertTriangle, Eye, EyeOff, Send, Trash2, X } from "lucide-react";
 import { ApiError, api } from "../api";
-import { formatLabel } from "../utils/format";
+import { formatLabel, getTodayIST } from "../utils/format";
 import type { CopilotResponse, Employee, RoleType } from "../types";
+
+export interface CopilotAutoPrompt {
+  nonce: number;
+  text: string;
+  userId: string;
+}
 
 interface CopilotDrawerProps {
   open: boolean;
   currentUser: Employee | null;
+  autoPrompt: CopilotAutoPrompt | null;
+  onAutoPromptConsumed: () => void;
   onClose: () => void;
 }
 
@@ -35,59 +43,175 @@ interface MessageEntry {
   response: CopilotResponse;
 }
 
-export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps) {
+function storageKey(userId: string): string {
+  return `rampway_copilot_${userId}_${getTodayIST()}`;
+}
+
+function loadHistory(userId: string): MessageEntry[] {
+  try {
+    const raw = localStorage.getItem(storageKey(userId));
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveHistory(userId: string, entries: MessageEntry[]): void {
+  try {
+    localStorage.setItem(storageKey(userId), JSON.stringify(entries));
+  } catch {
+    // Ignore storage quota errors gracefully
+  }
+}
+
+export function CopilotDrawer({
+  open,
+  currentUser,
+  autoPrompt,
+  onAutoPromptConsumed,
+  onClose,
+}: CopilotDrawerProps) {
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [history, setHistory] = useState<MessageEntry[]>([]);
   const [expandedPromptId, setExpandedPromptId] = useState<number | null>(null);
 
-  if (!open || !currentUser) return null;
+  const activeUserIdRef = useRef<string | null>(null);
+  const reqSeqRef = useRef(0);
+  const handledNonceRef = useRef<number | null>(null);
 
-  const chips = QUICK_PROMPTS[currentUser.role_type] || QUICK_PROMPTS.joiner;
+  // Strict per-user isolation: whenever active user changes, reset transient state & load ONLY their saved messages for today (IST)
+  useEffect(() => {
+    const uid = currentUser?.id ?? null;
+    activeUserIdRef.current = uid;
+    reqSeqRef.current += 1; // Invalidate any in-flight request from previous user
+    setInput("");
+    setLoading(false);
+    setError(null);
+    setExpandedPromptId(null);
+    setHistory(uid ? loadHistory(uid) : []);
+  }, [currentUser?.id]);
 
-  const ask = async (questionText: string) => {
+  const ask = async (questionText: string, userOverride?: Employee) => {
+    const user = userOverride ?? currentUser;
     const q = questionText.trim();
-    if (!q || loading) return;
+    if (!user || !q) return;
+
+    const myReqSeq = ++reqSeqRef.current;
+    const targetUserId = user.id;
     setLoading(true);
     setError(null);
+
     try {
       const res = await api.askCopilot(
         {
           question: q,
-          employee_id: currentUser.role_type === "joiner" ? currentUser.id : null,
+          employee_id: user.role_type === "joiner" ? user.id : null,
         },
-        currentUser.id
+        targetUserId
       );
-      setHistory((prev) => [{ id: Date.now(), question: q, response: res }, ...prev]);
-      setInput("");
+
+      const entry: MessageEntry = { id: Date.now() + myReqSeq, question: q, response: res };
+      // Always persist strictly to the initiating user's daily key
+      const existing = loadHistory(targetUserId);
+      const updated = [entry, ...existing];
+      saveHistory(targetUserId, updated);
+
+      // Only update visible UI if the user hasn't switched away
+      if (activeUserIdRef.current === targetUserId && reqSeqRef.current === myReqSeq) {
+        setHistory(updated);
+        setInput("");
+      }
     } catch (err) {
-      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Copilot request failed";
-      setError(msg);
+      if (activeUserIdRef.current === targetUserId && reqSeqRef.current === myReqSeq) {
+        const msg =
+          err instanceof ApiError ? `${err.status}: ${err.message}` : "Copilot request failed";
+        setError(msg);
+      }
     } finally {
-      setLoading(false);
+      if (activeUserIdRef.current === targetUserId && reqSeqRef.current === myReqSeq) {
+        setLoading(false);
+      }
     }
   };
 
+  // Once-only auto-send guarded by unique nonce (immune to StrictMode / re-renders)
+  useEffect(() => {
+    if (!open || !currentUser || !autoPrompt) return;
+    if (autoPrompt.userId !== currentUser.id) {
+      onAutoPromptConsumed();
+      return;
+    }
+    if (handledNonceRef.current === autoPrompt.nonce) return;
+
+    handledNonceRef.current = autoPrompt.nonce;
+    onAutoPromptConsumed();
+    void ask(autoPrompt.text, currentUser);
+  }, [open, currentUser?.id, autoPrompt, onAutoPromptConsumed]);
+
+  if (!open || !currentUser) return null;
+
+  const chips = QUICK_PROMPTS[currentUser.role_type] || QUICK_PROMPTS.joiner;
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     void ask(input);
   };
 
+  const handleClearToday = () => {
+    try {
+      localStorage.removeItem(storageKey(currentUser.id));
+    } catch {
+      // Ignore storage errors
+    }
+    reqSeqRef.current += 1;
+    setLoading(false);
+    setError(null);
+    setExpandedPromptId(null);
+    setHistory([]);
+  };
+
   return (
-    <div className="fixed inset-0 z-50 flex justify-end bg-[#1C1917]/25" role="dialog" aria-modal="true" aria-label="Rampway Copilot">
+    <div
+      className="fixed inset-0 z-50 flex justify-end bg-[#1C1917]/25"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Rampway Copilot"
+    >
       <div className="flex h-full w-full max-w-[460px] flex-col border-l border-[#E7E5E4] bg-[#FFFFFF]">
         {/* Header */}
-        <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
-          <div>
+        <div className="flex items-center justify-between gap-2 border-b border-[#E7E5E4] px-6 py-4">
+          <div className="min-w-0">
             <h2 className="text-[15px] font-semibold text-[#1C1917]">Rampway Copilot</h2>
-            <p className="text-[12px] text-[#78716C]">
+            <p className="truncate text-[12px] text-[#78716C]">
               Grounded in 5 policy PDFs · Viewing as {currentUser.name} ({formatLabel(currentUser.role_type)})
             </p>
           </div>
-          <button type="button" onClick={onClose} className="rw-btn-ghost p-1.5" aria-label="Close Copilot">
-            <X className="h-4 w-4" />
-          </button>
+          <div className="flex shrink-0 items-center gap-1.5">
+            {history.length > 0 && (
+              <button
+                type="button"
+                onClick={handleClearToday}
+                className="rw-btn-ghost px-2.5 py-1.5 text-[12px]"
+                aria-label="Clear today's Copilot history"
+              >
+                <Trash2 className="h-3 w-3 text-[#57534E]" />
+                Clear
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="rw-btn-ghost p-1.5"
+              aria-label="Close Copilot"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
         {/* Body */}
@@ -215,4 +339,3 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
     </div>
   );
 }
-

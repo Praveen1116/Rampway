@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { ApiError, api } from "../api";
 import { formatIST, formatLabel } from "../utils/format";
+import { buildJoinerPlanPrompt, getTodaysFocusTasks } from "../utils/priority";
+import { TodaysFocusCard } from "./TodaysFocusCard";
 import type {
   DSARExport,
   Dashboard,
@@ -27,6 +29,9 @@ import type {
 interface JoinerViewProps {
   currentUser: Employee;
   onToast: (kind: ToastMessage["kind"], text: string) => void;
+  onOpenCopilot: () => void;
+  onPlanWithCopilot: (promptText: string) => void;
+  onDataChanged: () => void;
 }
 
 const PHASE_META: Array<{ key: Phase; label: string; sub: string }> = [
@@ -55,7 +60,13 @@ function isEntityActive(bridgeLabel: string, entity: string): boolean {
   return bridgeLabel.toLowerCase().includes(entity.toLowerCase());
 }
 
-export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
+export function JoinerView({
+  currentUser,
+  onToast,
+  onOpenCopilot,
+  onPlanWithCopilot,
+  onDataChanged,
+}: JoinerViewProps) {
   const [dashboard, setDashboard] = useState<Dashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -124,12 +135,18 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
     );
   }, [dashboard]);
 
+  const focusItems = useMemo(() => {
+    if (!dashboard) return [];
+    return getTodaysFocusTasks(dashboard.tasks, "joiner", 3);
+  }, [dashboard]);
+
   const handleStatusChange = async (task: TaskItem, nextStatus: TaskStatus) => {
     if (task.status === nextStatus) return;
     setUpdatingTaskId(task.id);
     try {
       const updated = await api.patchTask(task.id, { status: nextStatus }, currentUser.id);
       setDashboard(updated);
+      onDataChanged();
       onToast("success", `Updated "${task.title}" to ${nextStatus.replace("_", " ")}`);
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to update task";
@@ -491,8 +508,15 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
           })}
         </div>
 
-        {/* Right Sidebar: Survey + Recent Activity */}
+        {/* Right Sidebar: Today's Focus + Survey + Recent Activity */}
         <aside className="space-y-6">
+          <TodaysFocusCard
+            items={focusItems}
+            subtitle="Top unblocked tasks you own"
+            onOpenCopilot={onOpenCopilot}
+            onPlanWithCopilot={() => onPlanWithCopilot(buildJoinerPlanPrompt(focusItems))}
+          />
+
           <section className="rw-card space-y-4">
             <div>
               <h3 className="text-[14px] font-semibold text-[#1C1917]">Experience Survey</h3>

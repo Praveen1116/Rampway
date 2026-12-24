@@ -40,6 +40,18 @@ export function formatIST(iso: string): string {
 }
 
 /**
+ * Return today's date in Asia/Kolkata (IST) formatted as YYYY-MM-DD.
+ */
+export function getTodayIST(): string {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+/**
  * Properly capitalize known acronyms, roles, and connector identifiers.
  */
 export function formatLabel(value: string): string {

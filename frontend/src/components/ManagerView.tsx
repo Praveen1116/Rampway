@@ -12,6 +12,8 @@ import {
 } from "lucide-react";
 import { ApiError, api } from "../api";
 import { formatIST, formatLabel } from "../utils/format";
+import { buildManagerPlanPrompt, getMultiEmployeeFocusTasks } from "../utils/priority";
+import { TodaysFocusCard } from "./TodaysFocusCard";
 import type {
   AIReview,
   Dashboard,
@@ -26,6 +28,9 @@ import type {
 interface ManagerViewProps {
   currentUser: Employee;
   onToast: (kind: ToastMessage["kind"], text: string) => void;
+  onOpenCopilot: () => void;
+  onPlanWithCopilot: (promptText: string) => void;
+  onDataChanged: () => void;
 }
 
 const RISK_BADGE: Record<string, string> = {
@@ -35,8 +40,15 @@ const RISK_BADGE: Record<string, string> = {
   low: "rw-badge rw-badge-success",
 };
 
-export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
+export function ManagerView({
+  currentUser,
+  onToast,
+  onOpenCopilot,
+  onPlanWithCopilot,
+  onDataChanged,
+}: ManagerViewProps) {
   const [reports, setReports] = useState<EmployeeSummary[]>([]);
+  const [reportDashboards, setReportDashboards] = useState<Dashboard[]>([]);
   const [loading, setLoading] = useState(true);
   const [selectedEmpId, setSelectedEmpId] = useState<string | null>(null);
   const [detail, setDetail] = useState<Dashboard | null>(null);
@@ -65,6 +77,10 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
     try {
       const list = await api.getEmployees(currentUser.id);
       setReports(list);
+      const dashboards = await Promise.all(
+        list.map((r) => api.getDashboard(r.employee.id, currentUser.id))
+      );
+      setReportDashboards(dashboards);
       if (list.length > 0 && (!selectedEmpId || !list.some((r) => r.employee.id === selectedEmpId))) {
         setSelectedEmpId(list[0].employee.id);
       }
@@ -112,11 +128,12 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
   }, [selectedEmpId]);
 
   const stats = useMemo(() => {
-    const overdueCompany = reports.reduce(
-      (sum, r) =>
+    // Match backend/scoring.py compute_manager_load: count ALL incomplete company-owned overdue tasks
+    const overdueCompany = reportDashboards.reduce(
+      (sum, d) =>
         sum +
-        r.metrics.critical_path_blockers.filter(
-          (b) => b.owner_type !== "joiner" && b.blocked_days > 0
+        d.tasks.filter(
+          (t) => t.owner_type !== "joiner" && t.status !== "completed" && t.overdue_days > 0
         ).length,
       0
     );
@@ -130,7 +147,7 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
         : 0;
     const loadLabel = overdueCompany >= 2 ? "High" : overdueCompany === 1 ? "Moderate" : "Balanced";
     return { overdueCompany, totalBlockers, avgHealth, loadLabel };
-  }, [reports]);
+  }, [reports, reportDashboards]);
 
   const managerTasks = useMemo(() => {
     if (!detail) return [];
@@ -152,6 +169,11 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
     });
   }, [detail]);
 
+  const managerFocusItems = useMemo(
+    () => getMultiEmployeeFocusTasks(reportDashboards, "manager", 3),
+    [reportDashboards]
+  );
+
   const handleSaveTask = async (task: TaskItem) => {
     setSavingTaskId(task.id);
     try {
@@ -165,6 +187,7 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
       );
       setDetail(updated);
       await loadReports();
+      onDataChanged();
       onToast("success", `Saved update for "${task.title}"`);
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Task update failed";
@@ -290,6 +313,15 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
           </div>
         </div>
       </section>
+
+      {/* Today's Focus — Manager-Owned Unblocked Actions */}
+      <TodaysFocusCard
+        items={managerFocusItems}
+        subtitle="Top unblocked manager-owned tasks across your direct reports"
+        showEmployeeName
+        onOpenCopilot={onOpenCopilot}
+        onPlanWithCopilot={() => onPlanWithCopilot(buildManagerPlanPrompt(managerFocusItems))}
+      />
 
       {/* Direct Reports Table */}
       <section className="rw-card p-0 overflow-hidden">
