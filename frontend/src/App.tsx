@@ -19,6 +19,16 @@ export function App() {
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
   const [refreshTick, setRefreshTick] = useState(0);
   const [hrTabRequest, setHrTabRequest] = useState<{ tab: "queue"; seq: number } | null>(null);
+  const [dismissedToastUsers, setDismissedToastUsers] = useState<Set<string>>(() => new Set());
+
+  const dismissDueToast = useCallback((userId: string) => {
+    setDismissedToastUsers((prev) => {
+      if (prev.has(userId)) return prev;
+      const next = new Set(prev);
+      next.add(userId);
+      return next;
+    });
+  }, []);
 
   const bumpRefresh = useCallback(() => {
     setRefreshTick((n) => n + 1);
@@ -91,6 +101,8 @@ export function App() {
         demoUsers={demoUsers}
         currentUser={currentUser}
         refreshTick={refreshTick}
+        dismissedToastUsers={dismissedToastUsers}
+        onDismissDueToast={dismissDueToast}
         onSwitchUser={(id) => {
           setAutoPrompt(null);
           setCopilotOpen(false);

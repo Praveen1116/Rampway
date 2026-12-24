@@ -12,18 +12,18 @@ import {
 interface DueNotificationsProps {
   currentUser: Employee | null;
   refreshTick: number;
+  dismissedToastUsers: Set<string>;
+  onDismissDueToast: (userId: string) => void;
   onOpenCopilot: () => void;
   onPlanWithCopilot: (promptText: string) => void;
   onOpenActionQueue: () => void;
 }
 
-function dismissKey(userId: string): string {
-  return `rw_due_toast_dismissed_${userId}`;
-}
-
 export function DueNotifications({
   currentUser,
   refreshTick,
+  dismissedToastUsers,
+  onDismissDueToast,
   onOpenCopilot,
   onPlanWithCopilot,
   onOpenActionQueue,
@@ -32,7 +32,6 @@ export function DueNotifications({
   const [items, setItems] = useState<DueItem[]>([]);
   const [hasComplianceLock, setHasComplianceLock] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState(0);
-  const [toastVisible, setToastVisible] = useState(false);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Close popover on outside click / Escape
@@ -60,7 +59,6 @@ export function DueNotifications({
       setItems([]);
       setPendingApprovals(0);
       setHasComplianceLock(false);
-      setToastVisible(false);
       return;
     }
 
@@ -100,15 +98,11 @@ export function DueNotifications({
         setItems(result.items);
         setHasComplianceLock(result.hasComplianceLock);
         setPendingApprovals(approvals);
-
-        const isDismissed = sessionStorage.getItem(dismissKey(currentUser.id)) === "1";
-        setToastVisible(result.items.length > 0 && !isDismissed);
       } catch {
         if (cancelled) return;
         setItems([]);
         setHasComplianceLock(false);
         setPendingApprovals(0);
-        setToastVisible(false);
       }
     })();
 
@@ -136,18 +130,19 @@ export function DueNotifications({
   })();
 
   const handleDismissToast = () => {
-    sessionStorage.setItem(dismissKey(currentUser.id), "1");
-    setToastVisible(false);
+    onDismissDueToast(currentUser.id);
   };
 
   const handleViewFromToast = () => {
-    handleDismissToast();
+    onDismissDueToast(currentUser.id);
     if (currentUser.role_type === "hr" && pendingApprovals > 0) {
       onOpenActionQueue();
     } else {
       setOpen(true);
     }
   };
+
+  const showToast = count > 0 && !open && !dismissedToastUsers.has(currentUser.id);
 
   return (
     <>
@@ -271,8 +266,8 @@ export function DueNotifications({
         )}
       </div>
 
-      {/* Subtle dismissible top-right banner toast (hidden whenever Bell popover is open) */}
-      {toastVisible && !open && count > 0 && (
+      {/* Subtle dismissible top-right banner toast (hidden whenever Bell popover is open or dismissed in memory) */}
+      {showToast && (
         <div
           role="status"
           className="fixed right-6 top-[74px] z-40 flex max-w-md items-center gap-3 rounded-xl border border-[#FDE68A] bg-[#FFFBEB] px-4 py-2.5 text-[12.5px] text-[#92400E]"

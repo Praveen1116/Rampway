@@ -6,6 +6,8 @@ interface TopBarProps {
   demoUsers: Employee[];
   currentUser: Employee | null;
   refreshTick: number;
+  dismissedToastUsers: Set<string>;
+  onDismissDueToast: (userId: string) => void;
   onSwitchUser: (userId: string) => void;
   onOpenCopilot: () => void;
   onPlanWithCopilot: (promptText: string) => void;
@@ -22,6 +24,8 @@ export function TopBar({
   demoUsers,
   currentUser,
   refreshTick,
+  dismissedToastUsers,
+  onDismissDueToast,
   onSwitchUser,
   onOpenCopilot,
   onPlanWithCopilot,
@@ -93,6 +97,8 @@ export function TopBar({
           <DueNotifications
             currentUser={currentUser}
             refreshTick={refreshTick}
+            dismissedToastUsers={dismissedToastUsers}
+            onDismissDueToast={onDismissDueToast}
             onOpenCopilot={onOpenCopilot}
             onPlanWithCopilot={onPlanWithCopilot}
             onOpenActionQueue={onOpenActionQueue}
