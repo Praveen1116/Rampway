@@ -64,6 +64,15 @@ const CONNECTOR_ICONS: Record<string, typeof Mail> = {
   github: GitBranch,
 };
 
+const CONNECTOR_LABELS: Record<string, string> = {
+  notion: "Notion",
+  email: "Email",
+  hrms: "HRMS",
+  lms: "LMS",
+  calendar: "Calendar",
+  github: "GitHub",
+};
+
 const PHASE_LABELS: Record<string, string> = {
   pre_joining: "Pre-Joining",
   onboarding: "Day 1–30",
@@ -75,7 +84,15 @@ const OWNER_LABELS: Record<string, string> = {
   it: "IT",
   manager: "Manager",
   joiner: "Joiner",
+  system: "System",
 };
+
+function formatUtcTimestamp(iso: string): string {
+  const hasTz = /(?:Z|[+-]\d{2}:\d{2})$/i.test(iso.trim());
+  const normalized = hasTz ? iso.trim() : `${iso.trim().replace(" ", "T")}Z`;
+  const parsed = new Date(normalized);
+  return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
+}
 
 export function HRView({ currentUser, onToast }: HRViewProps) {
   const [tab, setTab] = useState<HRTab>("overview");
@@ -83,6 +100,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
   const [queue, setQueue] = useState<ActionQueueItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [connectors, setConnectors] = useState<MCPConnector[]>([]);
+  const [allUsers, setAllUsers] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
 
   const [activeReview, setActiveReview] = useState<AIReview | null>(null);
@@ -111,16 +129,18 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [ov, q, logs, mcp] = await Promise.all([
+      const [ov, q, logs, mcp, users] = await Promise.all([
         api.getHROverview(currentUser.id),
         api.getActionQueue(currentUser.id),
         api.getAuditLogs(currentUser.id),
         api.getMCPStatus(),
+        api.getDemoUsers(),
       ]);
       setOverview(ov);
       setQueue(q);
       setAuditLogs(logs);
       setConnectors(mcp);
+      setAllUsers(users);
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to load HR data";
       onToast("danger", msg);
@@ -252,17 +272,17 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
 
   const phaseChartData = overview
     ? Object.entries(overview.phase_breakdown).map(([k, v]) => ({
-        name: PHASE_LABELS[k] || k,
-        completed: v.completion_pct,
-      }))
+      name: PHASE_LABELS[k] || k,
+      completed: v.completion_pct,
+    }))
     : [];
 
   const deptChartData = overview
     ? Object.entries(overview.department_averages).map(([dept, v]) => ({
-        department: dept,
-        progress: v.avg_progress_pct,
-        health: v.avg_health_score,
-      }))
+      department: dept,
+      progress: v.avg_progress_pct,
+      health: v.avg_health_score,
+    }))
     : [];
 
   if (loading && !overview) {
@@ -301,9 +321,8 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
               key={t.key}
               type="button"
               onClick={() => setTab(t.key)}
-              className={`relative whitespace-nowrap pb-3 text-[13.5px] font-medium transition-colors ${
-                active ? "text-[#1C1917]" : "text-[#78716C] hover:text-[#57534E]"
-              }`}
+              className={`relative whitespace-nowrap pb-3 text-[13.5px] font-medium transition-colors ${active ? "text-[#1C1917]" : "text-[#78716C] hover:text-[#57534E]"
+                }`}
             >
               <span>{t.label}</span>
               {t.key === "queue" && pendingQueueCount > 0 && (
@@ -770,26 +789,52 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E7E5E4]">
-                {auditLogs.map((log) => (
-                  <tr key={log.id}>
-                    <td className="px-6 py-3 rw-tabular text-[#57534E] whitespace-nowrap">
-                      {new Date(log.created_at).toLocaleString()}
-                    </td>
-                    <td className="px-4 py-3 font-mono text-[11.5px] text-[#1C1917]">
-                      {log.actor_id || "system"}
-                    </td>
-                    <td className="px-4 py-3 capitalize text-[#57534E]">{log.actor_role}</td>
-                    <td className="px-4 py-3 font-medium text-[#1C1917]">{log.action}</td>
-                    <td className="px-4 py-3 font-mono text-[11.5px] text-[#57534E]">
-                      {log.target_type}:{log.target_id}
-                    </td>
-                    <td className="px-6 py-3">
-                      <span className={log.pii_masked ? "rw-badge rw-badge-success" : "rw-badge"}>
-                        {log.pii_masked ? "Masked" : "N/A"}
-                      </span>
-                    </td>
-                  </tr>
-                ))}
+                {(() => {
+                  const userNameById = new Map<string, string>();
+                  for (const u of allUsers) {
+                    userNameById.set(u.id, u.name);
+                  }
+                  if (overview) {
+                    for (const j of overview.joiners) {
+                      userNameById.set(j.employee.id, j.employee.name);
+                    }
+                  }
+                  const formatActor = (actorId: string | null) => {
+                    if (!actorId || actorId === "system") return "System";
+                    return userNameById.get(actorId) ?? actorId;
+                  };
+                  const formatTarget = (targetType: string, targetId: string) => {
+                    if (targetType === "system") return "System";
+                    if (targetType === "action_queue" || targetType === "employee_task") {
+                      return `${targetType}:#${targetId}`;
+                    }
+                    const resolved = userNameById.get(targetId);
+                    if (resolved) return `${targetType}:${resolved}`;
+                    return `${targetType}:${targetId}`;
+                  };
+                  return auditLogs.map((log) => (
+                    <tr key={log.id}>
+                      <td className="px-6 py-3 rw-tabular text-[#57534E] whitespace-nowrap">
+                        {formatUtcTimestamp(log.created_at)}
+                      </td>
+                      <td className="px-4 py-3 text-[12px] font-medium text-[#1C1917]">
+                        {formatActor(log.actor_id)}
+                      </td>
+                      <td className="px-4 py-3 text-[#57534E]">
+                        {OWNER_LABELS[log.actor_role] ?? log.actor_role}
+                      </td>
+                      <td className="px-4 py-3 font-medium text-[#1C1917]">{log.action}</td>
+                      <td className="px-4 py-3 font-mono text-[11.5px] text-[#57534E]">
+                        {formatTarget(log.target_type, log.target_id)}
+                      </td>
+                      <td className="px-6 py-3">
+                        <span className={log.pii_masked ? "rw-badge rw-badge-success" : "rw-badge"}>
+                          {log.pii_masked ? "Masked" : "N/A"}
+                        </span>
+                      </td>
+                    </tr>
+                  ));
+                })()}
               </tbody>
             </table>
           </div>
@@ -817,8 +862,8 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                       <Icon className="h-4 w-4 text-[#1C1917]" />
                     </div>
                     <div>
-                      <div className="text-[14px] font-semibold capitalize text-[#1C1917]">
-                        {c.connector}
+                      <div className="text-[14px] font-semibold text-[#1C1917]">
+                        {CONNECTOR_LABELS[c.connector] ?? c.connector}
                       </div>
                       <div className="text-[11px] font-mono text-[#78716C]">{c.access}</div>
                     </div>

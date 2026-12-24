@@ -483,8 +483,9 @@ def sync_living_brief_to_notion(
         if t.status != "completed"
     ][:6]
 
+    emp_names = {e.id: e.name for e in db.query(Employee).all()}
     formatted_notes = [
-        f"[{n.created_at.strftime('%Y-%m-%d')} | {n.actor_id or 'unknown'}] {n.title}"
+        f"[{n.created_at.strftime('%Y-%m-%d')} | {emp_names.get(n.actor_id, n.actor_id) if n.actor_id else 'unknown'}] {n.title}"
         for n in manual_notes
     ]
 
