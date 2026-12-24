@@ -54,6 +54,11 @@ def _get_dense_model() -> TextEmbedding:
     return _dense_model
 
 
+def get_dense_model() -> TextEmbedding:
+    """Expose the cached local FastEmbed dense model for reuse (e.g. injection guard)."""
+    return _get_dense_model()
+
+
 def _get_sparse_model() -> SparseTextEmbedding:
     global _sparse_model
     if _sparse_model is None:

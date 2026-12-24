@@ -25,6 +25,7 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, api } from "../api";
+import { formatIST, formatLabel } from "../utils/format";
 import type {
   AIReview,
   ActionQueueItem,
@@ -64,27 +65,10 @@ const CONNECTOR_ICONS: Record<string, typeof Mail> = {
   github: GitBranch,
 };
 
-const CONNECTOR_LABELS: Record<string, string> = {
-  notion: "Notion",
-  email: "Email",
-  hrms: "HRMS",
-  lms: "LMS",
-  calendar: "Calendar",
-  github: "GitHub",
-};
-
 const PHASE_LABELS: Record<string, string> = {
   pre_joining: "Pre-Joining",
   onboarding: "Day 1–30",
   post_onboarding: "Day 30–90",
-};
-
-const OWNER_LABELS: Record<string, string> = {
-  hr: "HR",
-  it: "IT",
-  manager: "Manager",
-  joiner: "Joiner",
-  system: "System",
 };
 
 interface RolePreset {
@@ -167,13 +151,6 @@ const ROLE_PRESETS: Record<string, RolePreset> = {
     slaDays: 20,
   },
 };
-
-function formatUtcTimestamp(iso: string): string {
-  const hasTz = /(?:Z|[+-]\d{2}:\d{2})$/i.test(iso.trim());
-  const normalized = hasTz ? iso.trim() : `${iso.trim().replace(" ", "T")}Z`;
-  const parsed = new Date(normalized);
-  return Number.isNaN(parsed.getTime()) ? iso : parsed.toLocaleString();
-}
 
 export function HRView({ currentUser, onToast }: HRViewProps) {
   const [tab, setTab] = useState<HRTab>("overview");
@@ -282,6 +259,24 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
       await loadAll();
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Sync failed";
+      onToast("danger", msg);
+    } finally {
+      setBusyId(null);
+    }
+  };
+
+  const handleNudgeJoiner = async (empId: string, empName: string) => {
+    setBusyId(`nudge:${empId}`);
+    try {
+      const res = await api.nudgeJoiner(empId, currentUser.id);
+      if (res.status === "skipped") {
+        onToast("neutral", res.message || `No pending joiner-owned tasks for ${empName}`);
+      } else {
+        onToast("success", res.message || `Nudge queued for ${empName}`);
+        await loadAll();
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Nudge failed";
       onToast("danger", msg);
     } finally {
       setBusyId(null);
@@ -547,7 +542,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                     const affectedNames = d.affected_employee_ids
                       .map((id) => joinerNameById.get(id) ?? id)
                       .join(", ");
-                    const ownerLabel = OWNER_LABELS[d.owner_type] ?? d.owner_type;
+                    const ownerLabel = formatLabel(d.owner_type);
                     return (
                       <li key={d.task_key} className="flex items-center justify-between py-2.5 text-[13px]">
                         <div>
@@ -698,6 +693,14 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                             >
                               Notion Brief
                             </button>
+                            <button
+                              type="button"
+                              onClick={() => handleNudgeJoiner(j.employee.id, j.employee.name)}
+                              disabled={busyId === `nudge:${j.employee.id}`}
+                              className="rw-btn-ghost py-1 text-[12px]"
+                            >
+                              {busyId === `nudge:${j.employee.id}` ? "Drafting…" : "Nudge Joiner"}
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -811,8 +814,15 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                     <p className="text-[12px] text-[#78716C] rw-tabular">
                       To: {item.target_owner_name || item.target_owner_id} (
                       {item.target_owner_email || "—"}) · Bundled:{" "}
-                      {item.bundled_employee_ids.join(", ")} ·{" "}
-                      {new Date(item.created_at).toLocaleString()}
+                      {item.bundled_employee_ids
+                        .map(
+                          (id) =>
+                            allUsers.find((u) => u.id === id)?.name ??
+                            overview?.joiners.find((j) => j.employee.id === id)?.employee.name ??
+                            id
+                        )
+                        .join(", ")}{" "}
+                      · {formatIST(item.created_at)}
                     </p>
                   </div>
 
@@ -911,13 +921,13 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                   return auditLogs.map((log) => (
                     <tr key={log.id}>
                       <td className="px-6 py-3 rw-tabular text-[#57534E] whitespace-nowrap">
-                        {formatUtcTimestamp(log.created_at)}
+                        {formatIST(log.created_at)}
                       </td>
                       <td className="px-4 py-3 text-[12px] font-medium text-[#1C1917]">
                         {formatActor(log.actor_id)}
                       </td>
                       <td className="px-4 py-3 text-[#57534E]">
-                        {OWNER_LABELS[log.actor_role] ?? log.actor_role}
+                        {formatLabel(log.actor_role)}
                       </td>
                       <td className="px-4 py-3 font-medium text-[#1C1917]">{log.action}</td>
                       <td className="px-4 py-3 font-mono text-[11.5px] text-[#57534E]">
@@ -959,7 +969,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                     </div>
                     <div>
                       <div className="text-[14px] font-semibold text-[#1C1917]">
-                        {CONNECTOR_LABELS[c.connector] ?? c.connector}
+                        {formatLabel(c.connector)}
                       </div>
                       <div className="text-[11px] font-mono text-[#78716C]">{c.access}</div>
                     </div>

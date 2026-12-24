@@ -130,6 +130,18 @@ export const api = {
       userId,
     }),
 
+  nudgeJoiner: (employeeId: string, userId: string) =>
+    apiFetch<{
+      status: "queued" | "skipped";
+      action_id?: number;
+      priority?: "critical" | "normal";
+      pending_count?: number;
+      message?: string;
+    }>(`/api/ai/nudge-joiner/${employeeId}`, {
+      method: "POST",
+      userId,
+    }),
+
   askCopilot: (payload: { question: string; employee_id?: string | null }, userId: string) =>
     apiFetch<CopilotResponse>("/api/ai/copilot", {
       method: "POST",

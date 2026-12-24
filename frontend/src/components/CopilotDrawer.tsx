@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { AlertTriangle, Eye, EyeOff, Send, X } from "lucide-react";
 import { ApiError, api } from "../api";
+import { formatLabel } from "../utils/format";
 import type { CopilotResponse, Employee, RoleType } from "../types";
 
 interface CopilotDrawerProps {
@@ -81,7 +82,7 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
           <div>
             <h2 className="text-[15px] font-semibold text-[#1C1917]">Rampway Copilot</h2>
             <p className="text-[12px] text-[#78716C]">
-              Grounded in 5 policy PDFs · Viewing as {currentUser.name} ({currentUser.role_type})
+              Grounded in 5 policy PDFs · Viewing as {currentUser.name} ({formatLabel(currentUser.role_type)})
             </p>
           </div>
           <button type="button" onClick={onClose} className="rw-btn-ghost p-1.5" aria-label="Close Copilot">
@@ -128,6 +129,7 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
             const { response } = entry;
             const showPrompt = expandedPromptId === entry.id;
             const isIntro = (response.mode as string) === "assistant_intro";
+            const isBlocked = (response.mode as string) === "injection_blocked";
             const modeLabel = isIntro ? "assistant" : response.mode;
             return (
               <div key={entry.id} className="min-w-0 space-y-3 rounded-xl border border-[#E7E5E4] p-4">
@@ -154,9 +156,11 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
                     className={
                       response.safety_escalated
                         ? "rw-badge rw-badge-danger"
-                        : response.mode === "groq_live"
-                          ? "rw-badge rw-badge-success"
-                          : "rw-badge"
+                        : isBlocked
+                          ? "rw-badge rw-badge-warning"
+                          : response.mode === "groq_live"
+                            ? "rw-badge rw-badge-success"
+                            : "rw-badge"
                     }
                   >
                     {modeLabel}
@@ -169,7 +173,7 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
                       {c.source_file} · p.{c.page}
                     </span>
                   ))}
-                  {!response.safety_escalated && !isIntro && (
+                  {!response.safety_escalated && !isIntro && !isBlocked && (
                     <button
                       type="button"
                       onClick={() => setExpandedPromptId(showPrompt ? null : entry.id)}
@@ -181,8 +185,8 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
                   )}
                 </div>
 
-                {showPrompt && !response.safety_escalated && !isIntro && (
-                  <pre className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-3 font-mono text-[11px] text-[#57534E]">
+                {showPrompt && !response.safety_escalated && !isIntro && !isBlocked && (
+                  <pre className="min-w-0 max-h-56 overflow-y-auto whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-3 font-mono text-[11px] text-[#57534E]">
                     {response.masked_prompt_preview}
                   </pre>
                 )}

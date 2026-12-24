@@ -11,6 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, api } from "../api";
+import { formatIST, formatLabel } from "../utils/format";
 import type {
   DSARExport,
   Dashboard,
@@ -46,13 +47,6 @@ const STATUS_BADGE: Record<TaskStatus, string> = {
   completed: "rw-badge rw-badge-success",
   in_progress: "rw-badge rw-badge-warning",
   not_started: "rw-badge",
-};
-
-const OWNER_LABELS: Record<string, string> = {
-  hr: "HR",
-  it: "IT",
-  manager: "Manager",
-  joiner: "Joiner",
 };
 
 const ENTITIES = ["Snapdeal", "Unicommerce / Shipway", "Stellaro / Rangita"];
@@ -333,7 +327,7 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
               <p className="text-[13px] text-[#92400E]">
                 {companyBlockers[0].title} (owned by{" "}
                 <span className="font-medium">
-                  {OWNER_LABELS[companyBlockers[0].owner_type] ?? companyBlockers[0].owner_type}
+                  {formatLabel(companyBlockers[0].owner_type)}
                 </span>
                 {companyBlockers[0].blocked_days > 0
                   ? `, overdue ${companyBlockers[0].blocked_days}d`
@@ -448,7 +442,7 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
                         <p className="text-[12.5px] text-[#57534E]">{task.description}</p>
                         <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#78716C]">
                           <span className="rw-badge">
-                            {OWNER_LABELS[task.owner_type] ?? task.owner_type}
+                            {formatLabel(task.owner_type)}
                           </span>
                           <span className="rw-badge capitalize">{task.pillar}</span>
                           <span className="rw-tabular">{task.timeline_label}</span>
@@ -580,7 +574,7 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
                 <li key={ev.id} className="space-y-0.5 text-[12.5px]">
                   <p className="text-[#1C1917]">{ev.title}</p>
                   <p className="text-[11px] text-[#78716C] rw-tabular">
-                    {new Date(ev.created_at).toLocaleString()}
+                    {formatIST(ev.created_at)}
                   </p>
                 </li>
               ))}

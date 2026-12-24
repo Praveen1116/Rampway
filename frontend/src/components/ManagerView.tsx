@@ -11,9 +11,9 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, api } from "../api";
+import { formatLabel } from "../utils/format";
 import type {
   AIReview,
-  BundledDigest,
   Dashboard,
   Employee,
   EmployeeSummary,
@@ -47,13 +47,12 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
   const [statusDrafts, setStatusDrafts] = useState<Record<number, TaskStatus>>({});
   const [savingTaskId, setSavingTaskId] = useState<number | null>(null);
 
-  // AI review, digest & notion sync state
+  // AI review, nudge & notion sync state
   const [reviewingId, setReviewingId] = useState<string | null>(null);
   const [review, setReview] = useState<AIReview | null>(null);
   const [showMaskedPrompt, setShowMaskedPrompt] = useState(false);
 
-  const [digestLoading, setDigestLoading] = useState(false);
-  const [digest, setDigest] = useState<BundledDigest | null>(null);
+  const [nudgingId, setNudgingId] = useState<string | null>(null);
 
   const [syncingId, setSyncingId] = useState<string | null>(null);
   const [notionResult, setNotionResult] = useState<NotionSyncResult | null>(null);
@@ -99,7 +98,6 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
 
   useEffect(() => {
     setReview(null);
-    setDigest(null);
     setNotionResult(null);
     setSelectedEmpId(null);
     void loadReports();
@@ -190,21 +188,20 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
     }
   };
 
-  const handleDigest = async () => {
-    setDigestLoading(true);
+  const handleNudgeJoiner = async (empId: string, empName: string) => {
+    setNudgingId(empId);
     try {
-      const res = await api.runBundledDigest(currentUser.id, currentUser.id);
-      setDigest(res);
-      onToast("success", `Bundled digest drafted (${res.email_count} email)`);
-    } catch (err) {
-      if (err instanceof ApiError && err.status === 403) {
-        onToast("warning", "403: Bundled digest generation requires HR role (Ananya Sharma).");
+      const res = await api.nudgeJoiner(empId, currentUser.id);
+      if (res.status === "skipped") {
+        onToast("neutral", res.message || `No pending joiner-owned tasks for ${empName}`);
       } else {
-        const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Digest failed";
-        onToast("danger", msg);
+        onToast("success", res.message || `Joiner nudge queued for ${empName}`);
       }
+    } catch (err) {
+      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Nudge failed";
+      onToast("danger", msg);
     } finally {
-      setDigestLoading(false);
+      setNudgingId(null);
     }
   };
 
@@ -254,16 +251,6 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
             Track two-sided ownership, clear manager blockers, and draft grounded check-ins.
           </p>
         </div>
-
-        <button
-          type="button"
-          onClick={handleDigest}
-          disabled={digestLoading}
-          className="rw-btn-ghost self-start sm:self-auto"
-        >
-          <Mail className="h-3.5 w-3.5 text-[#57534E]" />
-          <span>{digestLoading ? "Drafting…" : "Draft Bundled Digest"}</span>
-        </button>
       </section>
 
       {/* Summary Strip */}
@@ -380,6 +367,15 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
                           <FileText className="h-3.5 w-3.5 text-[#57534E]" />
                           {syncingId === r.employee.id ? "Syncing…" : "Sync Brief to Notion"}
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => handleNudgeJoiner(r.employee.id, r.employee.name)}
+                          disabled={nudgingId === r.employee.id}
+                          className="rw-btn-ghost"
+                        >
+                          <Mail className="h-3.5 w-3.5 text-[#57534E]" />
+                          {nudgingId === r.employee.id ? "Drafting…" : "Nudge Joiner"}
+                        </button>
                       </div>
                     </td>
                   </tr>
@@ -403,7 +399,7 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
                   {review.risk_level} risk
                 </span>
                 <span className="rw-badge">
-                  Primary owner: <strong className="ml-1 capitalize">{review.primary_blocker_owner}</strong>
+                  Primary owner: <strong className="ml-1">{formatLabel(review.primary_blocker_owner)}</strong>
                 </span>
                 <span className="rw-badge">{review.mode}</span>
               </div>
@@ -489,24 +485,6 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
         </section>
       )}
 
-      {/* Bundled Digest Preview */}
-      {digest && (
-        <section className="rw-card space-y-3">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-[15px] font-semibold text-[#1C1917]">
-              Bundled Digest Draft ({digest.email_count} email)
-            </h2>
-            <span className="rw-badge rw-badge-accent">
-              Covers: {digest.bundled_employee_names.join(", ")}
-            </span>
-          </div>
-          <div className="text-[13px] font-medium text-[#1C1917]">{digest.draft_email.subject}</div>
-          <pre className="whitespace-pre-wrap rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-4 font-mono text-[12px] text-[#57534E]">
-            {digest.draft_email.body}
-          </pre>
-        </section>
-      )}
-
       {/* Notion Sync Result */}
       {notionResult && (
         <section className="rw-card space-y-3">
@@ -575,7 +553,7 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
                       <span className="text-[13.5px] font-medium text-[#1C1917]">
                         {task.title}
                       </span>
-                      <span className="rw-badge capitalize">{task.owner_type}</span>
+                      <span className="rw-badge">{formatLabel(task.owner_type)}</span>
                       {task.overdue_days > 0 && task.status !== "completed" && (
                         <span className="rw-badge rw-badge-danger rw-tabular">
                           <AlertTriangle className="h-3 w-3" />
