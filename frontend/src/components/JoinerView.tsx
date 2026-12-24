@@ -48,6 +48,13 @@ const STATUS_BADGE: Record<TaskStatus, string> = {
   not_started: "rw-badge",
 };
 
+const OWNER_LABELS: Record<string, string> = {
+  hr: "HR",
+  it: "IT",
+  manager: "Manager",
+  joiner: "Joiner",
+};
+
 const ENTITIES = ["Snapdeal", "Unicommerce / Shipway", "Stellaro / Rangita"];
 
 function isEntityActive(bridgeLabel: string, entity: string): boolean {
@@ -104,6 +111,15 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
     }
     return groups;
   }, [dashboard, pillar]);
+
+  const taskTitleByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!dashboard) return map;
+    for (const t of dashboard.tasks) {
+      map.set(t.task_key, t.title);
+    }
+    return map;
+  }, [dashboard]);
 
   const companyBlockers = useMemo(() => {
     if (!dashboard) return [];
@@ -316,13 +332,17 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
               </div>
               <p className="text-[13px] text-[#92400E]">
                 {companyBlockers[0].title} (owned by{" "}
-                <span className="font-medium capitalize">{companyBlockers[0].owner_type}</span>
+                <span className="font-medium">
+                  {OWNER_LABELS[companyBlockers[0].owner_type] ?? companyBlockers[0].owner_type}
+                </span>
                 {companyBlockers[0].blocked_days > 0
                   ? `, overdue ${companyBlockers[0].blocked_days}d`
                   : ""}
                 ) is blocking:{" "}
                 <span className="font-medium">
-                  {companyBlockers[0].blocked_task_keys.join(", ")}
+                  {companyBlockers[0].blocked_task_keys
+                    .map((key) => taskTitleByKey.get(key) ?? key)
+                    .join(", ")}
                 </span>
                 . This delay is tracked on the company delivery side, not your output score.
               </p>
@@ -427,13 +447,17 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
                         </div>
                         <p className="text-[12.5px] text-[#57534E]">{task.description}</p>
                         <div className="flex flex-wrap items-center gap-2 text-[11.5px] text-[#78716C]">
-                          <span className="rw-badge capitalize">{task.owner_type}</span>
+                          <span className="rw-badge">
+                            {OWNER_LABELS[task.owner_type] ?? task.owner_type}
+                          </span>
                           <span className="rw-badge capitalize">{task.pillar}</span>
                           <span className="rw-tabular">{task.timeline_label}</span>
                           {task.depends_on_key && (
                             <span className="text-[#78716C]">
                               {task.is_blocked ? "Blocked by" : "After"}:{" "}
-                              <span className="font-mono text-[11px]">{task.depends_on_key}</span>
+                              <span>
+                                {taskTitleByKey.get(task.depends_on_key) ?? task.depends_on_key}
+                              </span>
                             </span>
                           )}
                         </div>
@@ -449,17 +473,19 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
                           {task.status === "completed" && <CheckCircle2 className="h-3 w-3" />}
                           {task.status.replace("_", " ")}
                         </span>
-                        <select
-                          aria-label={`Status for ${task.title}`}
-                          value={task.status}
-                          disabled={updatingTaskId === task.id}
-                          onChange={(e) => handleStatusChange(task, e.target.value as TaskStatus)}
-                          className="rw-input py-1.5 text-[12px]"
-                        >
-                          <option value="not_started">Not Started</option>
-                          <option value="in_progress">In Progress</option>
-                          <option value="completed">Completed</option>
-                        </select>
+                        {task.owner_type === "joiner" && (
+                          <select
+                            aria-label={`Status for ${task.title}`}
+                            value={task.status}
+                            disabled={updatingTaskId === task.id}
+                            onChange={(e) => handleStatusChange(task, e.target.value as TaskStatus)}
+                            className="rw-input py-1.5 text-[12px]"
+                          >
+                            <option value="not_started">Not Started</option>
+                            <option value="in_progress">In Progress</option>
+                            <option value="completed">Completed</option>
+                          </select>
+                        )}
                       </div>
                     </li>
                   ))}

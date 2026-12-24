@@ -131,9 +131,22 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
 
   const managerTasks = useMemo(() => {
     if (!detail) return [];
-    return detail.tasks.filter(
+    const filtered = detail.tasks.filter(
       (t) => t.owner_type === "manager" || (t.status !== "completed" && t.overdue_days > 0)
     );
+    const bucketOf = (t: TaskItem): number => {
+      if (t.status !== "completed" && t.overdue_days > 0) return 0; // Overdue
+      if (t.status === "in_progress") return 1; // In Progress
+      if (t.status !== "completed") return 2; // Not Started / Pending
+      return 3; // Completed
+    };
+    return [...filtered].sort((a, b) => {
+      const ba = bucketOf(a);
+      const bb = bucketOf(b);
+      if (ba !== bb) return ba - bb;
+      if (ba === 3) return b.due_date.localeCompare(a.due_date); // Completed: latest first
+      return a.due_date.localeCompare(b.due_date); // Active/pending: earliest/soonest first
+    });
   }, [detail]);
 
   const handleSaveTask = async (task: TaskItem) => {
