@@ -11,7 +11,7 @@ import {
   X,
 } from "lucide-react";
 import { ApiError, api } from "../api";
-import { formatLabel } from "../utils/format";
+import { formatIST, formatLabel } from "../utils/format";
 import type {
   AIReview,
   Dashboard,
@@ -58,6 +58,7 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
   const [notionResult, setNotionResult] = useState<NotionSyncResult | null>(null);
   const [notionTarget, setNotionTarget] = useState<{ id: string; name: string } | null>(null);
   const [notionNote, setNotionNote] = useState("");
+  const [showAllActivity, setShowAllActivity] = useState(false);
 
   const loadReports = async () => {
     setLoading(true);
@@ -104,6 +105,7 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
   }, [currentUser.id]);
 
   useEffect(() => {
+    setShowAllActivity(false);
     if (selectedEmpId) {
       void loadDetail(selectedEmpId);
     }
@@ -219,6 +221,9 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
       setNotionResult(res);
       setNotionTarget(null);
       setNotionNote("");
+      if (selectedEmpId === empId) {
+        await loadDetail(empId);
+      }
       onToast(
         "success",
         res.status === "sent" ? "Synced brief to Notion" : "Notion brief simulated (no API key)"
@@ -603,6 +608,57 @@ export function ManagerView({ currentUser, onToast }: ManagerViewProps) {
               ))}
             </ul>
           )}
+        </section>
+      )}
+
+      {/* Recent Activity — Selected Joiner (includes manager-visible manual_note entries) */}
+      {detail && (
+        <section className="rw-card space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="text-[14px] font-semibold text-[#1C1917]">
+              Recent Activity — {detail.employee.name}
+            </h3>
+            {detail.recent_events.length > 5 && (
+              <button
+                type="button"
+                onClick={() => setShowAllActivity((v) => !v)}
+                className="text-[12px] font-medium text-[#57534E] hover:text-[#1C1917]"
+              >
+                {showAllActivity ? "Show less" : `Show all (${detail.recent_events.length})`}
+              </button>
+            )}
+          </div>
+          {(() => {
+            const parseUtc = (iso: string) => {
+              const t = iso.trim();
+              const hasTz = /(?:Z|[+-]\d{2}:\d{2})$/i.test(t);
+              return new Date(hasTz ? t : `${t.replace(" ", "T")}Z`).getTime() || 0;
+            };
+            const sorted = [...detail.recent_events].sort(
+              (a, b) => parseUtc(b.created_at) - parseUtc(a.created_at)
+            );
+            const visible = showAllActivity ? sorted : sorted.slice(0, 5);
+            if (visible.length === 0) {
+              return <p className="text-[12.5px] text-[#78716C]">No recent activity yet.</p>;
+            }
+            return (
+              <ul className="space-y-3">
+                {visible.map((ev) => (
+                  <li key={ev.id} className="space-y-0.5 text-[12.5px]">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-[#1C1917]">{ev.title}</p>
+                      {ev.event_type === "manual_note" && (
+                        <span className="rw-badge">Internal Note</span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-[#78716C] rw-tabular">
+                      {formatIST(ev.created_at)}
+                    </p>
+                  </li>
+                ))}
+              </ul>
+            );
+          })()}
         </section>
       )}
 

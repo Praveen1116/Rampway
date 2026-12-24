@@ -72,6 +72,7 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
   const [dsarOpen, setDsarOpen] = useState(false);
   const [dsarData, setDsarData] = useState<DSARExport | null>(null);
   const [dsarLoading, setDsarLoading] = useState(false);
+  const [showAllActivity, setShowAllActivity] = useState(false);
 
   const loadDashboard = async () => {
     setLoading(true);
@@ -89,6 +90,7 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
 
   useEffect(() => {
     setPillar("all");
+    setShowAllActivity(false);
     void loadDashboard();
   }, [currentUser.id]);
 
@@ -568,17 +570,44 @@ export function JoinerView({ currentUser, onToast }: JoinerViewProps) {
           </section>
 
           <section className="rw-card space-y-3">
-            <h3 className="text-[14px] font-semibold text-[#1C1917]">Recent Activity</h3>
-            <ul className="space-y-3">
-              {dashboard.recent_events.slice(0, 6).map((ev) => (
-                <li key={ev.id} className="space-y-0.5 text-[12.5px]">
-                  <p className="text-[#1C1917]">{ev.title}</p>
-                  <p className="text-[11px] text-[#78716C] rw-tabular">
-                    {formatIST(ev.created_at)}
-                  </p>
-                </li>
-              ))}
-            </ul>
+            <div className="flex items-center justify-between gap-2">
+              <h3 className="text-[14px] font-semibold text-[#1C1917]">Recent Activity</h3>
+              {dashboard.recent_events.length > 5 && (
+                <button
+                  type="button"
+                  onClick={() => setShowAllActivity((v) => !v)}
+                  className="text-[12px] font-medium text-[#57534E] hover:text-[#1C1917]"
+                >
+                  {showAllActivity ? "Show less" : `Show all (${dashboard.recent_events.length})`}
+                </button>
+              )}
+            </div>
+            {(() => {
+              const parseUtc = (iso: string) => {
+                const t = iso.trim();
+                const hasTz = /(?:Z|[+-]\d{2}:\d{2})$/i.test(t);
+                return new Date(hasTz ? t : `${t.replace(" ", "T")}Z`).getTime() || 0;
+              };
+              const sorted = [...dashboard.recent_events].sort(
+                (a, b) => parseUtc(b.created_at) - parseUtc(a.created_at)
+              );
+              const visible = showAllActivity ? sorted : sorted.slice(0, 5);
+              if (visible.length === 0) {
+                return <p className="text-[12.5px] text-[#78716C]">No recent activity yet.</p>;
+              }
+              return (
+                <ul className="space-y-3">
+                  {visible.map((ev) => (
+                    <li key={ev.id} className="space-y-0.5 text-[12.5px]">
+                      <p className="text-[#1C1917]">{ev.title}</p>
+                      <p className="text-[11px] text-[#78716C] rw-tabular">
+                        {formatIST(ev.created_at)}
+                      </p>
+                    </li>
+                  ))}
+                </ul>
+              );
+            })()}
           </section>
         </aside>
       </div>

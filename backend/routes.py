@@ -102,7 +102,7 @@ def _append_audit(
     )
 
 
-def _build_dashboard(db: Session, emp: Employee) -> DashboardOut:
+def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> DashboardOut:
     templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
     emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
     surveys = (
@@ -111,9 +111,11 @@ def _build_dashboard(db: Session, emp: Employee) -> DashboardOut:
         .order_by(Survey.submitted_at.desc())
         .all()
     )
+    events_q = db.query(ActivityEvent).filter_by(employee_id=emp.id)
+    if viewer_role == "joiner":
+        events_q = events_q.filter(ActivityEvent.event_type != "manual_note")
     events = (
-        db.query(ActivityEvent)
-        .filter_by(employee_id=emp.id)
+        events_q
         .order_by(ActivityEvent.created_at.desc())
         .limit(25)
         .all()
@@ -199,7 +201,7 @@ def get_employee_dashboard(
     if emp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found")
     _assert_can_view_employee(user, emp)
-    return _build_dashboard(db, emp)
+    return _build_dashboard(db, emp, viewer_role=user.role_type)
 
 
 @router.patch("/tasks/{task_id}", response_model=DashboardOut)
@@ -261,7 +263,7 @@ def update_task(
         details=changes,
     )
     db.commit()
-    return _build_dashboard(db, emp)
+    return _build_dashboard(db, emp, viewer_role=user.role_type)
 
 
 @router.post("/surveys", response_model=SurveyOut, status_code=status.HTTP_201_CREATED)
@@ -518,7 +520,15 @@ def export_my_data(
     templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
     emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
     surveys = db.query(Survey).filter_by(employee_id=emp.id).order_by(Survey.submitted_at.desc()).all()
-    events = db.query(ActivityEvent).filter_by(employee_id=emp.id).order_by(ActivityEvent.created_at.desc()).all()
+    events = (
+        db.query(ActivityEvent)
+        .filter(
+            ActivityEvent.employee_id == emp.id,
+            ActivityEvent.event_type != "manual_note",
+        )
+        .order_by(ActivityEvent.created_at.desc())
+        .all()
+    )
 
     _append_audit(
         db,
