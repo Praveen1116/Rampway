@@ -5,7 +5,7 @@ import re
 from datetime import datetime
 from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, HTTPException, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -48,6 +48,10 @@ _POSH_ESCALATION_RE = re.compile(
 class CopilotRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=1000)
     employee_id: Optional[str] = None
+
+
+class NotionSyncRequest(BaseModel):
+    note: Optional[str] = None
 
 
 class ActionQueueOut(BaseModel):
@@ -424,11 +428,32 @@ def dismiss_action(
 @ai_router.post("/briefs/{employee_id}/sync-notion")
 def sync_living_brief_to_notion(
     employee_id: str,
+    body: Optional[NotionSyncRequest] = Body(default=None),
     user: Employee = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
     emp = _get_employee_or_404(db, employee_id)
     _assert_hr_or_manager(user, emp)
+
+    if body and body.note and body.note.strip():
+        db.add(
+            ActivityEvent(
+                employee_id=emp.id,
+                event_type="manual_note",
+                title=body.note.strip(),
+                actor_id=user.id,
+                importance="high",
+                metadata_json="{}",
+            )
+        )
+        db.commit()
+
+    manual_notes = (
+        db.query(ActivityEvent)
+        .filter_by(employee_id=emp.id, event_type="manual_note")
+        .order_by(ActivityEvent.created_at.asc(), ActivityEvent.id.asc())
+        .all()
+    )
 
     templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
     emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
@@ -458,6 +483,11 @@ def sync_living_brief_to_notion(
         if t.status != "completed"
     ][:6]
 
+    formatted_notes = [
+        f"[{n.created_at.strftime('%Y-%m-%d')} | {n.actor_id or 'unknown'}] {n.title}"
+        for n in manual_notes
+    ]
+
     title = f"Rampway 30/90 Living Brief — {emp.name} ({emp.entity})"
     sections: dict[str, Any] = {
         "Snapshot": (
@@ -472,6 +502,7 @@ def sync_living_brief_to_notion(
         "Experience Surveys": [
             f"{s.survey_type}: {s.score}/5 — {s.comment or 'No comment'}" for s in surveys
         ] or ["No surveys submitted yet."],
+        "Reviewer & HR Notes": formatted_notes or ["No reviewer or HR notes yet."],
         "Recent Activity": [e.title for e in events] or ["No recent activity."],
     }
 
@@ -484,10 +515,14 @@ def sync_living_brief_to_notion(
         target_type="employee",
         target_id=emp.id,
         pii_masked=True,
-        details={"mcp_status": notion_res["status"], "title": title},
+        details={
+            "mcp_status": notion_res["status"],
+            "title": title,
+            "saved_note_count": len(manual_notes),
+        },
     )
     db.commit()
-    return notion_res
+    return {**notion_res, "saved_note_count": len(manual_notes)}
 
 
 @ai_router.get("/mcp/status")
