@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import re
 import time
 from collections import defaultdict
 from datetime import date
@@ -68,6 +69,20 @@ DIGEST_SCHEMA: dict[str, Any] = {
     "required": ["priority", "subject", "executive_summary", "body"],
     "additionalProperties": False,
 }
+
+
+_EMAIL_STYLE_RULE = (
+    "Write plain text only (no markdown like **bold**). "
+    "Never use placeholders like [Your Name] or [Sender]. "
+    "Always end emails with:\n\nThanks,\nRampway AI People Innovation"
+)
+
+
+def _sanitize_email_body(body: str) -> str:
+    """Replace placeholder sign-offs and strip literal markdown bold markers."""
+    cleaned = re.sub(r"\[your name\]", "Rampway AI People Innovation", body, flags=re.IGNORECASE)
+    cleaned = cleaned.replace("**", "")
+    return cleaned
 
 
 def _slug(name: str) -> str:
@@ -380,6 +395,7 @@ class SynthesisActionAgent(Executor):
             "You are Rampway's AI People Innovation synthesis agent for AceVector. "
             "Be crisp, evidence-backed, and execution-first. Never claim predictions as facts. "
             "Always distinguish joiner-owned vs manager/company-owned blockers. "
+            f"{_EMAIL_STYLE_RULE} "
             "Return valid JSON matching the schema."
         )
 
@@ -436,7 +452,8 @@ class SynthesisActionAgent(Executor):
                 "Recommended next steps:",
                 *[f"- {a}" for a in actions],
                 "",
-                "— Rampway Draft (Pending Human Approval; Not Sent)",
+                "Thanks,",
+                "Rampway AI People Innovation",
             ]
             return {
                 "risk_level": risk_level,
@@ -497,7 +514,7 @@ class SynthesisActionAgent(Executor):
             "citations": rag.get("citations", []),
             "draft_email": {
                 "subject": data["draft_subject"],
-                "body": data["draft_body"],
+                "body": _sanitize_email_body(data["draft_body"]),
                 "priority": final_priority,
             },
             "agent_trace": agent_trace,
@@ -686,7 +703,7 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
             )
             for pi in b["pending_items"]:
                 lines.append(f"    - {pi}")
-        lines.extend(["", "— Rampway Draft (Pending Human Approval; Not Sent)"])
+        lines.extend(["", "Thanks,", "Rampway AI People Innovation"])
         return {
             "priority": priority,
             "subject": subject,
@@ -695,7 +712,10 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
         }
 
     llm_res = call_groq_structured(
-        system_prompt="You are Rampway's Zero-Spam digest writer. Combine all pending items into ONE brief, scannable email.",
+        system_prompt=(
+            "You are Rampway's Zero-Spam digest writer. Combine all pending items into ONE brief, scannable email. "
+            f"{_EMAIL_STYLE_RULE}"
+        ),
         user_prompt=digest_prompt,
         json_schema=DIGEST_SCHEMA,
         schema_name="bundled_manager_digest",
@@ -717,7 +737,7 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
         "email_count": 1,
         "draft_email": {
             "subject": data["subject"],
-            "body": data["body"],
+            "body": _sanitize_email_body(data["body"]),
             "priority": "critical" if any_critical else data["priority"],
         },
         "executive_summary": data["executive_summary"],

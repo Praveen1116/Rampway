@@ -152,11 +152,14 @@ export const api = {
       userId,
     }),
 
-  syncBriefToNotion: (employeeId: string, userId: string) =>
-    apiFetch<NotionSyncResult>(`/api/briefs/${employeeId}/sync-notion`, {
+  syncBriefToNotion: (employeeId: string, userId: string, note?: string) => {
+    const trimmed = note?.trim();
+    return apiFetch<NotionSyncResult>(`/api/briefs/${employeeId}/sync-notion`, {
       method: "POST",
       userId,
-    }),
+      ...(trimmed ? { body: JSON.stringify({ note: trimmed }) } : {}),
+    });
+  },
 
   getMCPStatus: () => apiFetch<MCPConnector[]>("/api/mcp/status"),
 };

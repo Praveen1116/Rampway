@@ -89,6 +89,8 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
   const [activeDigest, setActiveDigest] = useState<BundledDigest | null>(null);
   const [activeNotion, setActiveNotion] = useState<NotionSyncResult | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [notionTarget, setNotionTarget] = useState<{ id: string; name: string } | null>(null);
+  const [notionNote, setNotionNote] = useState("");
 
   // Journey Builder state
   const [taskKey, setTaskKey] = useState("product_analytics_deepdive");
@@ -161,11 +163,20 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
     }
   };
 
-  const handleNotionSync = async (empId: string) => {
+  const openNotionModal = (empId: string, empName: string) => {
+    setNotionTarget({ id: empId, name: empName });
+    setNotionNote("");
+  };
+
+  const handleNotionSync = async () => {
+    if (!notionTarget) return;
+    const empId = notionTarget.id;
     setBusyId(`notion:${empId}`);
     try {
-      const res = await api.syncBriefToNotion(empId, currentUser.id);
+      const res = await api.syncBriefToNotion(empId, currentUser.id, notionNote);
       setActiveNotion(res);
+      setNotionTarget(null);
+      setNotionNote("");
       onToast("success", `Notion brief ${res.status}`);
       await loadAll();
     } catch (err) {
@@ -566,7 +577,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                             </button>
                             <button
                               type="button"
-                              onClick={() => handleNotionSync(j.employee.id)}
+                              onClick={() => openNotionModal(j.employee.id, j.employee.name)}
                               disabled={busyId === `notion:${j.employee.id}`}
                               className="rw-btn-ghost py-1 text-[12px]"
                             >
@@ -959,6 +970,60 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
             </button>
           </form>
         </section>
+      )}
+
+      {/* Notion Sync Optional Note Modal */}
+      {notionTarget && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/30 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Sync Brief to Notion — ${notionTarget.name}`}
+        >
+          <div className="w-full max-w-lg rounded-xl border border-[#E7E5E4] bg-[#FFFFFF]">
+            <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
+              <h2 className="text-[15px] font-semibold text-[#1C1917]">
+                Sync Brief to Notion — {notionTarget.name}
+              </h2>
+              <button
+                type="button"
+                onClick={() => setNotionTarget(null)}
+                disabled={busyId === `notion:${notionTarget.id}`}
+                className="rw-btn-ghost p-1.5"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="p-6">
+              <textarea
+                rows={4}
+                value={notionNote}
+                onChange={(e) => setNotionNote(e.target.value)}
+                placeholder="Add an optional HR/manager note (saved to DB and preserved on future syncs)..."
+                className="rw-input w-full resize-none"
+              />
+            </div>
+            <div className="flex items-center justify-end gap-2 border-t border-[#E7E5E4] px-6 py-3">
+              <button
+                type="button"
+                onClick={() => setNotionTarget(null)}
+                disabled={busyId === `notion:${notionTarget.id}`}
+                className="rw-btn-ghost"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleNotionSync}
+                disabled={busyId === `notion:${notionTarget.id}`}
+                className="rw-btn-primary"
+              >
+                {busyId === `notion:${notionTarget.id}` ? "Syncing…" : "Sync to Notion"}
+              </button>
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );
