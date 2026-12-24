@@ -131,7 +131,7 @@ def sync_brief_to_notion(
     sections: dict[str, Any],
     approved: bool = False,
 ) -> dict[str, Any]:
-    """Create a structured child page under NOTION_PARENT_PAGE_ID after human approval."""
+    """Idempotently upsert a structured child page under NOTION_PARENT_PAGE_ID after human approval."""
     _require_approval(approved)
     blocks = _build_notion_blocks(sections)
     preview_blocks = [
@@ -144,33 +144,121 @@ def sync_brief_to_notion(
         return {
             "tool": "notion",
             "status": "simulated",
+            "action": "simulated",
             "page_url": None,
             "title": title,
             "preview_blocks": preview_blocks,
             "error": None,
         }
 
-    payload = {
-        "parent": {"page_id": parent_page_id},
-        "properties": {
-            "title": {
-                "title": [{"type": "text", "text": {"content": title[:200]}}]
-            }
-        },
-        "children": blocks,
-    }
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Notion-Version": NOTION_VERSION,
         "Content-Type": "application/json",
     }
+    truncated_title = title[:200]
+
+    def _list_all_children(block_id: str) -> list[dict[str, Any]]:
+        results: list[dict[str, Any]] = []
+        cursor: str | None = None
+        while True:
+            params: dict[str, Any] = {"page_size": 100}
+            if cursor:
+                params["start_cursor"] = cursor
+            r = httpx.get(
+                f"https://api.notion.com/v1/blocks/{block_id}/children",
+                headers=headers,
+                params=params,
+                timeout=_HTTP_TIMEOUT,
+            )
+            r.raise_for_status()
+            data = r.json()
+            results.extend(data.get("results", []))
+            if not data.get("has_more") or not data.get("next_cursor"):
+                break
+            cursor = data["next_cursor"]
+        return results
 
     try:
+        # 1. Check if a child_page with the exact same title already exists
+        existing_page_id: str | None = None
+        for child in _list_all_children(parent_page_id):
+            if (
+                child.get("type") == "child_page"
+                and (child.get("child_page", {}).get("title") or "") == truncated_title
+                and not child.get("archived")
+            ):
+                existing_page_id = child.get("id")
+                break
+
+        # 2. If found: delete old child blocks, append fresh blocks, return updated_existing
+        if existing_page_id:
+            old_blocks = _list_all_children(existing_page_id)
+            for blk in old_blocks:
+                blk_id = blk.get("id")
+                if blk_id:
+                    del_resp = httpx.delete(
+                        f"https://api.notion.com/v1/blocks/{blk_id}",
+                        headers=headers,
+                        timeout=_HTTP_TIMEOUT,
+                    )
+                    del_resp.raise_for_status()
+
+            patch_resp = httpx.patch(
+                f"https://api.notion.com/v1/blocks/{existing_page_id}/children",
+                headers=headers,
+                json={"children": blocks},
+                timeout=_HTTP_TIMEOUT,
+            )
+            if patch_resp.status_code >= 400:
+                return {
+                    "tool": "notion",
+                    "status": "simulated",
+                    "action": "simulated",
+                    "page_url": None,
+                    "title": title,
+                    "preview_blocks": preview_blocks,
+                    "error": f"Notion API {patch_resp.status_code}: {patch_resp.text[:240]}",
+                }
+
+            page_url: str | None = f"https://www.notion.so/{existing_page_id.replace('-', '')}"
+            try:
+                page_resp = httpx.get(
+                    f"https://api.notion.com/v1/pages/{existing_page_id}",
+                    headers=headers,
+                    timeout=_HTTP_TIMEOUT,
+                )
+                if page_resp.status_code < 400:
+                    page_url = page_resp.json().get("url") or page_url
+            except Exception:
+                pass
+
+            return {
+                "tool": "notion",
+                "status": "sent",
+                "action": "updated_existing",
+                "page_url": page_url,
+                "title": title,
+                "preview_blocks": preview_blocks,
+                "error": None,
+            }
+
+        # 3. Not found: create new child page
+        payload = {
+            "parent": {"page_id": parent_page_id},
+            "properties": {
+                "title": {
+                    "title": [{"type": "text", "text": {"content": truncated_title}}]
+                }
+            },
+            "children": blocks,
+        }
         resp = httpx.post(NOTION_API_URL, headers=headers, json=payload, timeout=_HTTP_TIMEOUT)
         if resp.status_code >= 400:
             return {
                 "tool": "notion",
                 "status": "simulated",
+                "action": "simulated",
                 "page_url": None,
                 "title": title,
                 "preview_blocks": preview_blocks,
@@ -180,6 +268,7 @@ def sync_brief_to_notion(
         return {
             "tool": "notion",
             "status": "sent",
+            "action": "created",
             "page_url": data.get("url"),
             "title": title,
             "preview_blocks": preview_blocks,
@@ -189,6 +278,7 @@ def sync_brief_to_notion(
         return {
             "tool": "notion",
             "status": "simulated",
+            "action": "simulated",
             "page_url": None,
             "title": title,
             "preview_blocks": preview_blocks,
