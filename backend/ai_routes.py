@@ -44,6 +44,28 @@ _POSH_ESCALATION_RE = re.compile(
     re.IGNORECASE,
 )
 
+_GREETING_RE = re.compile(
+    r"^(?:hi|hello|hey|good morning|good afternoon|good evening|namaste|yo)[!.?\s]*$",
+    re.IGNORECASE,
+)
+
+_THANKS_RE = re.compile(
+    r"^(?:thanks|thank you|thx|ty|bye|ok thanks)[!.?\s]*$",
+    re.IGNORECASE,
+)
+
+_UI_NAV_GUIDE = (
+    "Rampway UI Navigation Guide:\n"
+    "- Check task status / mark own task complete: Joiner View → 90-Day LaUnChpad Journey (dropdown only on Joiner-owned tasks).\n"
+    "- Update manager-owned tasks / blockers: Manager View → Tasks & Feedback → Save Update.\n"
+    "- Run AI analysis: HR View → Overview → AI Review (or Manager View → Run AI Review).\n"
+    "- Approve or send drafted emails: HR View → Action Queue → Approve & Send (Email MCP).\n"
+    "- Sync Notion Living Brief with optional note: HR View → Overview → Notion Brief (or Manager View → Sync Brief to Notion).\n"
+    "- Add a role-specific task: HR View → Journey Builder → Add & Auto-Assign Task.\n"
+    "- Check audit history: HR View → Audit & Governance.\n"
+    "- Export personal onboarding data: Joiner View → My Data (DSAR)."
+)
+
 
 class CopilotRequest(BaseModel):
     question: str = Field(..., min_length=2, max_length=1000)
@@ -262,11 +284,47 @@ def copilot_qa(
             "safety_escalated": True,
         }
 
+    # Lightweight greeting & thanks handlers (only after POSH guardrail passes)
+    if _GREETING_RE.match(question):
+        return {
+            "answer": (
+                "Hey! I'm Rampway Copilot, your onboarding operations assistant. "
+                "I can answer questions grounded in AceVector's onboarding policies "
+                "(Day-1 setup, ecosystem overview, SLAs, support contacts) and point you "
+                "to the right screen for onboarding tasks. What would you like to check?"
+            ),
+            "citations": [],
+            "mode": "assistant_intro",
+            "pii_masked": False,
+            "masked_prompt_preview": "[SKIPPED_LLM — GREETING]",
+            "safety_escalated": False,
+        }
+
+    if _THANKS_RE.match(question):
+        return {
+            "answer": (
+                "You're welcome! Let me know if you need anything else on onboarding tasks, "
+                "policies, or where to find something in Rampway."
+            ),
+            "citations": [],
+            "mode": "assistant_intro",
+            "pii_masked": False,
+            "masked_prompt_preview": "[SKIPPED_LLM — CLOSING]",
+            "safety_escalated": False,
+        }
+
+    def _word_safe_trim(text: str, max_len: int) -> str:
+        clean = text.replace("\n", " ").strip()
+        if len(clean) <= max_len:
+            return clean
+        cut = clean.rfind(" ", 0, max_len)
+        return clean[: cut if cut > 0 else max_len].strip()
+
     # Normal grounded RAG + role-aware Copilot flow
     hits = hybrid_search(question, limit=3)
     citations = _dedupe_citations(hits)
     policy_snippets = "\n".join(
-        f"[{h['source_file']} p.{h['page']}] {h['text'][:350]}" for h in hits
+        f"[{h['source_file']} p.{h['page']}] {_word_safe_trim(h['text'], 380)}" for h in hits
     ) or "No matching policy snippets found."
 
     role_context = f"User role: {user.role_type} ({user.name})."
@@ -289,17 +347,20 @@ def copilot_qa(
     def _fallback_answer(_prompt: str) -> str:
         top = hits[0] if hits else None
         if top:
-            clean_excerpt = top["text"].replace("\n", " ").strip()[:320]
             return (
-                f"Based on {top['source_file']} (p.{top['page']}): {clean_excerpt}"
+                f"Based on {top['source_file']} (p.{top['page']}): {_word_safe_trim(top['text'], 360)}"
             )
         return "I couldn't find a matching policy section. Please check with HR or IT Support."
 
     llm_res = call_groq_text(
         system_prompt=(
             "You are Rampway Copilot, AceVector's concise 90-day onboarding assistant. "
-            "Answer strictly using the provided policy context and role status. "
-            "Cite source filenames inline when relevant. Keep answers under 4 sentences."
+            "Answer strictly using the provided policy context, role status, and UI Navigation Guide below. "
+            "If asked whether a specific task is completed and the task status isn't present in the provided context, "
+            "never guess—direct the user to the exact Rampway view below to verify live status. "
+            "Cite source filenames inline when relevant. Keep answers under 4 sentences. "
+            "Write plain text only (no markdown like **bold**).\n\n"
+            f"{_UI_NAV_GUIDE}"
         ),
         user_prompt=(
             f"{role_context}\n\n"
@@ -311,8 +372,10 @@ def copilot_qa(
         fallback_fn=_fallback_answer,
     )
 
+    clean_answer = str(llm_res["data"]).replace("**", "").strip()
+
     return {
-        "answer": llm_res["data"],
+        "answer": clean_answer,
         "citations": citations,
         "mode": llm_res["mode"],
         "pii_masked": llm_res["pii_masked"],

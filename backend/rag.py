@@ -84,7 +84,10 @@ def _ensure_collection(client: QdrantClient, mode: str) -> None:
 
 
 def _chunk_text(text: str, chunk_size: int = 600, overlap: int = 100) -> list[str]:
-    """Split text into overlapping chunks (~500-700 chars) without cutting words."""
+    """Split text into overlapping chunks on paragraph/line/word boundaries.
+
+    Never slices strings by raw character index, so words, emails, and URLs stay intact.
+    """
     normalized = re.sub(r"[ \t]+", " ", text)
     normalized = re.sub(r"\n{3,}", "\n\n", normalized).strip()
     if not normalized:
@@ -92,28 +95,59 @@ def _chunk_text(text: str, chunk_size: int = 600, overlap: int = 100) -> list[st
     if len(normalized) <= chunk_size:
         return [normalized]
 
-    chunks: list[str] = []
-    start = 0
-    length = len(normalized)
+    # Build atomic units: prefer whole paragraphs/lines, fall back to whole words only for very long lines
+    units: list[str] = []
+    for para in normalized.split("\n\n"):
+        para = para.strip()
+        if not para:
+            continue
+        for line in para.split("\n"):
+            line = line.strip()
+            if not line:
+                continue
+            if len(line) <= chunk_size:
+                units.append(line)
+            else:
+                buf = ""
+                for word in line.split():
+                    candidate = f"{buf} {word}".strip() if buf else word
+                    if buf and len(candidate) > chunk_size:
+                        units.append(buf)
+                        buf = word
+                    else:
+                        buf = candidate
+                if buf:
+                    units.append(buf)
 
-    while start < length:
-        end = min(length, start + chunk_size)
-        if end < length:
-            # Prefer breaking on newline or space near the target window
-            split_pos = max(normalized.rfind("\n", start + chunk_size // 2, end), normalized.rfind(" ", start + chunk_size // 2, end))
-            if split_pos > start:
-                end = split_pos
-        chunk = normalized[start:end].strip()
-        if chunk:
-            chunks.append(chunk)
-        if end >= length:
-            break
-        # Step back by overlap aligned to a word boundary
-        next_start = max(start + 1, end - overlap)
-        space_pos = normalized.find(" ", next_start, end)
-        if space_pos != -1:
-            next_start = space_pos + 1
-        start = next_start
+    if not units:
+        return []
+
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+
+    for unit in units:
+        add_len = len(unit) + (1 if cur else 0)
+        if cur and cur_len + add_len > chunk_size:
+            chunks.append("\n".join(cur))
+            # Carry trailing whole units up to ~overlap chars
+            ov: list[str] = []
+            ov_len = 0
+            for prev in reversed(cur):
+                prev_len = len(prev) + (1 if ov else 0)
+                if ov and ov_len + prev_len > overlap:
+                    break
+                ov.insert(0, prev)
+                ov_len += prev_len
+                if ov_len >= overlap:
+                    break
+            cur = ov
+            cur_len = ov_len
+        cur.append(unit)
+        cur_len += len(unit) + (1 if len(cur) > 1 else 0)
+
+    if cur:
+        chunks.append("\n".join(cur))
 
     return chunks
 
@@ -122,14 +156,19 @@ def _deterministic_id(source_file: str, page: int, chunk_index: int) -> str:
     return str(uuid.uuid5(uuid.NAMESPACE_URL, f"rampway:{source_file}:p{page}:c{chunk_index}"))
 
 
-def index_policy_pdfs(docs_dir: str = "docs") -> dict[str, Any]:
-    """Extract, chunk, embed, and upsert all PDFs in docs_dir idempotently."""
+def index_policy_pdfs(docs_dir: str = "docs", recreate: bool = False) -> dict[str, Any]:
+    """Extract, chunk, embed, and upsert all PDFs in docs_dir idempotently.
+
+    When recreate=True, drops and rebuilds the collection so stale chunks are removed.
+    """
     target_dir = Path(docs_dir)
     if not target_dir.is_absolute() and not target_dir.exists():
         target_dir = _REPO_ROOT / docs_dir
 
     pdf_files = sorted(target_dir.glob("*.pdf"))
     client, mode = get_qdrant_client()
+    if recreate and client.collection_exists(COLLECTION_NAME):
+        client.delete_collection(collection_name=COLLECTION_NAME)
     _ensure_collection(client, mode)
 
     records: list[dict[str, Any]] = []
@@ -253,8 +292,8 @@ def hybrid_search(
 
 
 if __name__ == "__main__":
-    run1 = index_policy_pdfs()
-    run2 = index_policy_pdfs()
+    run1 = index_policy_pdfs(recreate=True)
+    run2 = index_policy_pdfs(recreate=False)
     print(f"Index run 1: {run1}")
     print(f"Index run 2: {run2}")
     assert run1["total_points"] == run2["total_points"], "Indexing is not idempotent!"

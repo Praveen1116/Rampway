@@ -90,7 +90,7 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
         </div>
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto p-6 space-y-5">
+        <div className="flex-1 overflow-y-auto overflow-x-hidden p-6 space-y-5">
           {/* Quick Prompts */}
           <div className="space-y-2">
             <div className="text-[11.5px] font-medium uppercase tracking-[0.04em] text-[#78716C]">
@@ -127,9 +127,13 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
           {history.map((entry) => {
             const { response } = entry;
             const showPrompt = expandedPromptId === entry.id;
+            const isIntro = (response.mode as string) === "assistant_intro";
+            const modeLabel = isIntro ? "assistant" : response.mode;
             return (
-              <div key={entry.id} className="space-y-3 rounded-xl border border-[#E7E5E4] p-4">
-                <div className="text-[12.5px] font-medium text-[#1C1917]">{entry.question}</div>
+              <div key={entry.id} className="min-w-0 space-y-3 rounded-xl border border-[#E7E5E4] p-4">
+                <div className="min-w-0 break-words [overflow-wrap:anywhere] text-[12.5px] font-medium text-[#1C1917]">
+                  {entry.question}
+                </div>
 
                 {response.safety_escalated && (
                   <div className="flex items-start gap-2.5 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[12px] text-[#991B1B]">
@@ -141,11 +145,11 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
                   </div>
                 )}
 
-                <p className="whitespace-pre-wrap text-[13px] leading-relaxed text-[#57534E]">
+                <p className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[#57534E]">
                   {response.answer}
                 </p>
 
-                <div className="flex flex-wrap items-center gap-1.5 border-t border-[#E7E5E4] pt-3">
+                <div className="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-[#E7E5E4] pt-3">
                   <span
                     className={
                       response.safety_escalated
@@ -155,14 +159,17 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
                           : "rw-badge"
                     }
                   >
-                    {response.mode}
+                    {modeLabel}
                   </span>
                   {response.citations.map((c, idx) => (
-                    <span key={idx} className="rw-badge rw-tabular">
+                    <span
+                      key={idx}
+                      className="rw-badge rw-tabular max-w-full whitespace-normal break-words [overflow-wrap:anywhere]"
+                    >
                       {c.source_file} · p.{c.page}
                     </span>
                   ))}
-                  {!response.safety_escalated && (
+                  {!response.safety_escalated && !isIntro && (
                     <button
                       type="button"
                       onClick={() => setExpandedPromptId(showPrompt ? null : entry.id)}
@@ -174,8 +181,8 @@ export function CopilotDrawer({ open, currentUser, onClose }: CopilotDrawerProps
                   )}
                 </div>
 
-                {showPrompt && !response.safety_escalated && (
-                  <pre className="whitespace-pre-wrap rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-3 font-mono text-[11px] text-[#57534E]">
+                {showPrompt && !response.safety_escalated && !isIntro && (
+                  <pre className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-3 font-mono text-[11px] text-[#57534E]">
                     {response.masked_prompt_preview}
                   </pre>
                 )}
