@@ -206,11 +206,20 @@ def send_approved_email(
     """Send an approved onboarding email via Resend or SMTP, with truthful simulation fallback."""
     _require_approval(approved)
 
+    override = (os.getenv("DEMO_EMAIL_OVERRIDE") or "").strip()
+    if override:
+        actual_to = override
+        actual_body = f"[Demo redirect — intended recipient: {to_email}]\n\n{body}"
+    else:
+        actual_to = to_email
+        actual_body = body
+
     if not _email_live_configured():
         return {
             "tool": "email",
             "status": "simulated",
             "to": to_email,
+            "delivered_to": actual_to,
             "subject": subject,
             "priority": priority,
             "error": None,
@@ -228,10 +237,10 @@ def send_approved_email(
             msg = EmailMessage()
             msg["Subject"] = subject
             msg["From"] = from_addr
-            msg["To"] = to_email
+            msg["To"] = actual_to
             if priority == "critical":
                 msg["X-Priority"] = "1"
-            msg.set_content(body)
+            msg.set_content(actual_body)
 
             with smtplib.SMTP(host, port, timeout=_HTTP_TIMEOUT) as server:
                 server.starttls()
@@ -248,9 +257,9 @@ def send_approved_email(
                 },
                 json={
                     "from": from_addr,
-                    "to": [to_email],
+                    "to": [actual_to],
                     "subject": subject,
-                    "text": body,
+                    "text": actual_body,
                 },
                 timeout=_HTTP_TIMEOUT,
             )
@@ -259,6 +268,7 @@ def send_approved_email(
                     "tool": "email",
                     "status": "simulated",
                     "to": to_email,
+                    "delivered_to": actual_to,
                     "subject": subject,
                     "priority": priority,
                     "error": f"Resend API {resp.status_code}: {resp.text[:240]}",
@@ -268,6 +278,7 @@ def send_approved_email(
             "tool": "email",
             "status": "sent",
             "to": to_email,
+            "delivered_to": actual_to,
             "subject": subject,
             "priority": priority,
             "error": None,
@@ -277,6 +288,7 @@ def send_approved_email(
             "tool": "email",
             "status": "simulated",
             "to": to_email,
+            "delivered_to": actual_to,
             "subject": subject,
             "priority": priority,
             "error": str(exc),
