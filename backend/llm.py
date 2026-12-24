@@ -66,6 +66,94 @@ def _unmask_recursive(value: Any, reverse_map: dict[str, str]) -> Any:
     return value
 
 
+def _get_fallback_client(primary_model: str) -> tuple[OpenAI, str] | None:
+    api_key = (os.getenv("FALLBACK_LLM_API_KEY") or "").strip()
+    if not api_key:
+        return None
+    base_url = (os.getenv("FALLBACK_LLM_BASE_URL") or GROQ_BASE_URL).strip()
+    model = (os.getenv("FALLBACK_LLM_MODEL") or primary_model).strip()
+    client = OpenAI(
+        api_key=api_key,
+        base_url=base_url,
+        timeout=GROQ_TIMEOUT_SECONDS,
+        max_retries=1,
+    )
+    return client, model
+
+
+def _build_provider_chain(primary_model: str) -> list[tuple[OpenAI, str, str]]:
+    """Build ordered (client, model, mode) list: primary Groq -> optional secondary fallback."""
+    chain: list[tuple[OpenAI, str, str]] = []
+    primary = _get_client()
+    if primary is not None:
+        chain.append((primary, primary_model, "groq_live"))
+    secondary = _get_fallback_client(primary_model)
+    if secondary is not None:
+        sec_client, sec_model = secondary
+        chain.append((sec_client, sec_model, "fallback_live"))
+    return chain
+
+
+def _parse_structured_json(raw_content: str, json_schema: dict[str, Any]) -> dict[str, Any]:
+    parsed = json.loads(raw_content or "{}")
+    if not isinstance(parsed, dict):
+        raise ValueError("Structured response must be a JSON object")
+    required = json_schema.get("required") or []
+    for key in required:
+        if key not in parsed:
+            raise ValueError(f"Missing required JSON field: {key}")
+    return parsed
+
+
+def _call_structured_on_provider(
+    client: OpenAI,
+    model: str,
+    masked_system: str,
+    masked_user: str,
+    json_schema: dict[str, Any],
+    schema_name: str,
+    temperature: float,
+    allow_json_object_degrade: bool,
+) -> dict[str, Any]:
+    messages = [
+        {"role": "system", "content": masked_system},
+        {"role": "user", "content": masked_user},
+    ]
+    try:
+        response = client.chat.completions.create(
+            model=model,
+            temperature=temperature,
+            messages=messages,
+            response_format={
+                "type": "json_schema",
+                "json_schema": {
+                    "name": schema_name,
+                    "strict": True,
+                    "schema": json_schema,
+                },
+            },
+        )
+        return _parse_structured_json(response.choices[0].message.content or "{}", json_schema)
+    except Exception:
+        if not allow_json_object_degrade:
+            raise
+        # Secondary OpenAI-compatible endpoints may lack strict json_schema; degrade to json_object
+        schema_hint = (
+            f"{masked_system}\n\nRespond ONLY with a valid JSON object matching this schema:\n"
+            f"{json.dumps(json_schema)}"
+        )
+        response = client.chat.completions.create(
+            model=model,
+            temperature=temperature,
+            messages=[
+                {"role": "system", "content": schema_hint},
+                {"role": "user", "content": masked_user},
+            ],
+            response_format={"type": "json_object"},
+        )
+        return _parse_structured_json(response.choices[0].message.content or "{}", json_schema)
+
+
 def _envelope(
     data: Any,
     mode: str,
@@ -94,41 +182,36 @@ def call_groq_structured(
     fallback_fn: Callable[[str], dict[str, Any]] | None = None,
     temperature: float = 0.1,
 ) -> dict[str, Any]:
-    """Call Groq with strict JSON schema output, PII masking, and graceful offline fallback."""
+    """Call primary Groq -> optional secondary LLM -> deterministic offline fallback.
+
+    PII masking always runs once before any provider call.
+    """
     started = time.perf_counter()
     model = _resolve_model(model_tier)
     masked_system, masked_user, reverse_map = _mask_pair(system_prompt, user_prompt, known_names)
     pii_masked = bool(reverse_map)
 
-    client = _get_client()
-    if client is None:
-        fallback_data = fallback_fn(user_prompt) if fallback_fn else {}
-        return _envelope(fallback_data, "offline_fallback", model, masked_user, pii_masked, started)
+    chain = _build_provider_chain(model)
+    for client, provider_model, mode in chain:
+        try:
+            parsed = _call_structured_on_provider(
+                client=client,
+                model=provider_model,
+                masked_system=masked_system,
+                masked_user=masked_user,
+                json_schema=json_schema,
+                schema_name=schema_name,
+                temperature=temperature,
+                allow_json_object_degrade=(mode == "fallback_live"),
+            )
+            unmasked = _unmask_recursive(parsed, reverse_map)
+            return _envelope(unmasked, mode, provider_model, masked_user, pii_masked, started)
+        except Exception:
+            # Never expose provider API keys or tracebacks; continue cleanly to next tier
+            continue
 
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            temperature=temperature,
-            messages=[
-                {"role": "system", "content": masked_system},
-                {"role": "user", "content": masked_user},
-            ],
-            response_format={
-                "type": "json_schema",
-                "json_schema": {
-                    "name": schema_name,
-                    "strict": True,
-                    "schema": json_schema,
-                },
-            },
-        )
-        raw_content = response.choices[0].message.content or "{}"
-        parsed = json.loads(raw_content)
-        unmasked = _unmask_recursive(parsed, reverse_map)
-        return _envelope(unmasked, "groq_live", model, masked_user, pii_masked, started)
-    except Exception:
-        fallback_data = fallback_fn(user_prompt) if fallback_fn else {}
-        return _envelope(fallback_data, "offline_fallback", model, masked_user, pii_masked, started)
+    fallback_data = fallback_fn(user_prompt) if fallback_fn else {}
+    return _envelope(fallback_data, "offline_fallback", model, masked_user, pii_masked, started)
 
 
 def call_groq_text(
@@ -140,33 +223,36 @@ def call_groq_text(
     temperature: float = 0.2,
     max_tokens: int = 512,
 ) -> dict[str, Any]:
-    """Call Groq for short conversational/Copilot answers with PII masking and offline fallback."""
+    """Call primary Groq -> optional secondary LLM -> deterministic offline fallback.
+
+    PII masking always runs once before any provider call.
+    """
     started = time.perf_counter()
     model = _resolve_model(model_tier)
     masked_system, masked_user, reverse_map = _mask_pair(system_prompt, user_prompt, known_names)
     pii_masked = bool(reverse_map)
 
-    client = _get_client()
-    if client is None:
-        fallback_text = fallback_fn(user_prompt) if fallback_fn else ""
-        return _envelope(fallback_text, "offline_fallback", model, masked_user, pii_masked, started)
+    chain = _build_provider_chain(model)
+    for client, provider_model, mode in chain:
+        try:
+            response = client.chat.completions.create(
+                model=provider_model,
+                temperature=temperature,
+                max_tokens=max_tokens,
+                messages=[
+                    {"role": "system", "content": masked_system},
+                    {"role": "user", "content": masked_user},
+                ],
+            )
+            raw_content = (response.choices[0].message.content or "").strip()
+            unmasked = unmask_pii(raw_content, reverse_map)
+            return _envelope(unmasked, mode, provider_model, masked_user, pii_masked, started)
+        except Exception:
+            # Never expose provider API keys or tracebacks; continue cleanly to next tier
+            continue
 
-    try:
-        response = client.chat.completions.create(
-            model=model,
-            temperature=temperature,
-            max_tokens=max_tokens,
-            messages=[
-                {"role": "system", "content": masked_system},
-                {"role": "user", "content": masked_user},
-            ],
-        )
-        raw_content = (response.choices[0].message.content or "").strip()
-        unmasked = unmask_pii(raw_content, reverse_map)
-        return _envelope(unmasked, "groq_live", model, masked_user, pii_masked, started)
-    except Exception:
-        fallback_text = fallback_fn(user_prompt) if fallback_fn else ""
-        return _envelope(fallback_text, "offline_fallback", model, masked_user, pii_masked, started)
+    fallback_text = fallback_fn(user_prompt) if fallback_fn else ""
+    return _envelope(fallback_text, "offline_fallback", model, masked_user, pii_masked, started)
 
 
 if __name__ == "__main__":
@@ -210,7 +296,7 @@ if __name__ == "__main__":
         assert res["pii_masked"] is True, f"{label}: expected pii_masked=True"
         for raw in ["Aarav Mehta", "aarav.demo@acevector.example", "+91-9876543210"]:
             assert raw.lower() not in res["masked_prompt"].lower(), f"{label}: leaked {raw}"
-        assert res["mode"] in ("groq_live", "offline_fallback")
+        assert res["mode"] in ("groq_live", "fallback_live", "offline_fallback")
         assert set(res.keys()) == {"data", "mode", "model", "masked_prompt", "pii_masked", "latency_ms"}
         print(f"[{label}] mode={res['mode']} model={res['model']} pii_masked={res['pii_masked']} latency_ms={res['latency_ms']}")
         print(f"  masked_prompt: {res['masked_prompt']}")
