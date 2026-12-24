@@ -11,7 +11,7 @@ Most onboarding tools are either static checkbox trackers or chat wrappers aroun
 - **Three RBAC-scoped views on one shared SQLite dataset:**
   - **New Joiner View:** Dynamic entity welcome (`Your first friends at {entity}`), Two-Sided Execution Score, Time-to-First-Win, Sensitive Access lock status, company-blocker callout banner, multi-entity context bridge, pillar-filtered 90-day journey (editable only on joiner-owned tasks), Day-30/90 experience surveys, recent activity (latest 5, IST, internal notes hidden), and `My Data (DSAR)` JSON export.
   - **Hiring Manager View:** Direct-report cohort table with Two-Sided Score, sensitive access status, Time-to-First-Win, priority-sorted inline `Tasks & Feedback` editor (Overdue → In Progress → Not Started → Completed), per-joiner `Recent Activity` (including internal `manual_note` entries), `Run AI Review`, `Sync Brief to Notion` (optional note modal), and `Nudge Joiner`.
-  - **HR Team View:** Five tabs — **Overview** (Recharts phase & department completion charts, Process Debt alerts, Manager Load table with bundled digest trigger, full 5-joiner roster), **Action Queue** (human-in-the-loop approval for all AI/nudge emails), **Audit & Governance** (append-only log in IST), **MCP Hub** (live/simulated/plugin-ready connectors), and **Journey Builder** (role-targeted task injection with presets).
+  - **HR Team View:** Six tabs — **Overview** (Recharts phase & department completion charts, Process Debt alerts, Manager Load table with bundled digest trigger, full 5-joiner roster), **Action Queue** (human-in-the-loop approval for all AI/nudge emails), **Audit & Governance** (append-only log in IST), **Policy Docs** (HR-only PDF upload & replace with `Status: Active` table and `"Upload & Update Policy"` action), **MCP Hub** (live/simulated/plugin-ready connectors), and **Journey Builder** (role-targeted task injection with presets).
 - **Exact 22 LaUnChpad tasks + 5 role-specific First Real Win tasks** across 3 phases (`pre_joining`, `onboarding` Day 1–30, `post_onboarding` Day 30–90) and 4 outcome pillars (*Understand*, *Connect*, *Build*, *Contribute*), linked by `depends_on_key` chains.
 - **Deterministic scoring engine (`backend/scoring.py`):** Computes `overall_progress_pct`, `joiner_output_pct`, `company_delivery_pct`, `health_score` (0–100) with explicit `risk_signals`, `critical_path_blockers`, `days_to_first_win`, `preflight_status` (`READY` / `AT_RISK`), `sensitive_access_status` (`LOCKED` until `POSH & PII Training` completes), `manager_load`, and `process_debt` (tasks delayed or active across 2+ joiners).
 - **Journey Builder (`POST /api/tasks/template`):** HR-only live form with `ROLE_PRESETS` for all 5 joiner designations plus `all`, supporting `is_compliance` and `is_first_win` flags. Auto-assigns new `employee_tasks` rows to matching joiners immediately.
@@ -23,6 +23,7 @@ Most onboarding tools are either static checkbox trackers or chat wrappers aroun
 - **Nudge Joiner (`POST /api/ai/nudge-joiner/{employee_id}`):** Deterministic, zero-LLM reminder draft containing **only** the joiner's own pending/overdue `owner_type == "joiner"` tasks. Skips queueing if none remain. Strictly excludes `health_score`, `manager_load`, and internal HR/manager notes.
 - **Rampway Copilot (`POST /api/ai/copilot`):** Role-aware Q&A grounded via Qdrant Hybrid RAG, with UI navigation directions (never guesses missing live task status), zero-LLM greeting/thanks responses (`assistant_intro`), hard POSH safety escalation, 2-layer zero-Groq prompt-injection defense, reversible PII masking, an expandable `View Masked Prompt` inspector (up to 2,000 chars, masked question shown first), and strict per-user daily `localStorage` persistence (`rampway_copilot_${userId}_${istDate}`) with a `Clear` button.
 - **DueNotifications & TodaysFocusCard (deterministic frontend):** Header Bell popover listing strictly self-owned overdue/compliance/approval items with an in-memory dismissible top-right toast (`dismissedToastUsers` in `App.tsx`, hidden while popover is open), plus a top-3 unblocked `TodaysFocusCard` with one-click, nonce-guarded `"Plan with Copilot"` prompts.
+- **HR Policy Docs (`GET /api/hr/policies`, `POST /api/hr/policies/upload`):** HR-only Knowledge Base (`403` for non-HR) supporting adding or replacing policy PDFs (`.pdf`, max 10 MB, readable text required). Validates, chunks, and embeds the new PDF *before* deleting old Qdrant points for the target/replaced filename (and removing the old file if renamed) so stale chunks are never resurrected, logs `policy_pdf_added` / `policy_pdf_updated` in `audit_logs`, and exposes plain HR-friendly UI copy (`Status: Active`, `"Upload & Update Policy"`).
 - **MCP Hub (`backend/mcp_clients.py`):**
   - `notion` — idempotent upsert of 30/90-day Living Brief child pages under `NOTION_PARENT_PAGE_ID` (persists HR/manager `manual_note` entries with resolved display names).
   - `email` — Resend HTTPS API (or stdlib SMTP) with `DEMO_EMAIL_OVERRIDE` redirect support returning both `to` and `delivered_to`.
@@ -81,7 +82,7 @@ flowchart LR
 
 ## 4. Security, Privacy & Guardrails
 
-- **Server-side RBAC (`401`/`403`):** Every `/api/*` endpoint except `/health`, `/api/demo-users`, and `/api/mcp/status` resolves `x-demo-user-id`. Joiners cannot read another joiner's dashboard, DSAR export, or any HR/manager route (`403`). Managers cannot view non-direct reports, draft another manager's digest, or approve/dismiss `action_queue` items (`403`).
+- **Server-side RBAC (`401`/`403`):** Every `/api/*` endpoint except `/health`, `/api/demo-users`, and `/api/mcp/status` resolves `x-demo-user-id`. Joiners cannot read another joiner's dashboard, DSAR export, or any HR/manager route (`403`), and `PATCH /api/tasks/{task_id}` rejects joiners attempting to update non-`joiner` tasks (`403`). Managers cannot view non-direct reports, draft another manager's digest, or approve/dismiss `action_queue` items (`403`). HR-only policy listing/upload endpoints return `403` for non-HR users.
 - **Reversible PII masking (`backend/pii.py`):** `mask_pii()` runs across `system_prompt` and `user_prompt` together before every Groq call, replacing emails (`[EMAIL_n]`), PANs (`[PAN_n]`), Aadhaar-like 12-digit numbers (`[AADHAAR_n]`, matched before phones), Indian phone numbers (`[PHONE_n]`), and `known_names` (`[PERSON_n]`). `unmask_pii()` restores placeholders locally after receiving the response.
 - **Internal note isolation:** `ActivityEvent` rows with `event_type == "manual_note"` are excluded from Joiner dashboard responses (`GET /api/employees/{id}/dashboard` and `PATCH /api/tasks/{id}`) and from Mini-DSAR exports (`GET /api/employees/{id}/my-data`). They remain visible to HR/managers and persist in Notion Living Briefs.
 - **POSH hard safety bypass:** Harassment, assault, abuse, retaliation, or formal POSH-complaint queries execute **first** inside `/api/ai/copilot`, skipping both prompt-injection filtering and the LLM, returning official demo IC/POSH contacts and logging `copilot_safety_escalation`.
@@ -110,11 +111,11 @@ Rampway/
 │   ├── scoring.py               # Pure-Python Two-Sided Score, health, blockers, manager_load, process_debt
 │   ├── routes.py                # Core RBAC REST APIs, DSAR export, HR overview, audit logs
 │   ├── pii.py                   # Reversible regex + known-name PII masker (DPDP minimization)
-│   ├── rag.py                   # Qdrant Hybrid RAG (dense + BM25 + RRF, word/line-safe chunking)
+│   ├── rag.py                   # Qdrant Hybrid RAG (dense + BM25 + RRF, word/line-safe chunking, upload/replace)
 │   ├── llm.py                   # Groq OpenAI-compatible wrapper with PII masking & offline fallback
 │   ├── agents.py                # Microsoft Agent Framework Fan-Out / Fan-In + bundled digest
 │   ├── mcp_clients.py           # Notion upsert, Resend/SMTP sender (+ DEMO_EMAIL_OVERRIDE), registry
-│   ├── ai_routes.py             # AI review, digest, nudge, Copilot (+ guards), Action Queue, Notion sync
+│   ├── ai_routes.py             # AI review, digest, nudge, Copilot (+ guards), Action Queue, Notion, Policy upload
 │   └── test_step2.py            # Isolated temp-DB verification script for seed, scoring, and RBAC
 ├── docs/                        # 5 sample demo policy PDFs (labeled Not Official AceVector Policy)
 │   ├── 01_day1_welcome_guide.pdf
@@ -141,7 +142,7 @@ Rampway/
             ├── TodaysFocusCard.tsx  # Top-3 unblocked self-owned focus card + "Plan with Copilot"
             ├── JoinerView.tsx   # Joiner dashboard, ownership-enforced tasks, survey, DSAR modal
             ├── ManagerView.tsx  # Cohort table, AI Review, Notion modal, Nudge, priority-sorted tasks
-            ├── HRView.tsx       # Overview charts, Action Queue, Audit Log, MCP Hub, Journey Builder
+            ├── HRView.tsx       # Overview, Action Queue, Audit Log, Policy Docs, MCP Hub, Journey Builder
             └── CopilotDrawer.tsx # Slide-over grounded Copilot with daily per-user persistence & safety UI
 ```
 
@@ -211,6 +212,17 @@ Keys defined in `.env.example`:
    ```
    Open `http://localhost:5173`.
 
+### Clean Demo Reset
+To restore a fresh seeded state before a walkthrough:
+```bash
+rm -f backend/rampway.db backend/rampway.db-wal backend/rampway.db-shm
+python3 -m backend.seed
+```
+To clear cached per-user Copilot plans in the browser, click **Clear** inside Copilot or run in DevTools Console:
+```js
+Object.keys(localStorage).filter((k) => k.startsWith("rampway_copilot_")).forEach((k) => localStorage.removeItem(k));
+```
+
 ### Offline Fallback Behavior
 The entire app runs without any external API keys:
 - No `GROQ_API_KEY` (and no `FALLBACK_LLM_API_KEY`) → `backend/llm.py` returns deterministic structured/text responses tagged `mode: "offline_fallback"`. If only the secondary key is set or primary fails, it serves `mode: "fallback_live"`.
@@ -256,7 +268,7 @@ All `/api/*` endpoints except `/api/demo-users` and `/api/mcp/status` require th
 | `GET` | `/api/demo-users` | Public | List seeded users for identity switcher |
 | `GET` | `/api/employees` | Scoped | Joiner: self · Manager: direct reports · HR: all joiners |
 | `GET` | `/api/employees/{employee_id}/dashboard` | Self / Mgr / HR | Full tasks, metrics, surveys, activity (`manual_note` stripped for joiners) |
-| `PATCH` | `/api/tasks/{task_id}` | Self / Mgr / HR | Update status/feedback, log `activity_events` & `audit_logs` |
+| `PATCH` | `/api/tasks/{task_id}` | Self (own) / Mgr / HR | Update status/feedback (`403` if joiner targets non-joiner task), log event & audit |
 | `POST` | `/api/surveys` | Joiner / HR | Submit Day-30 or Day-90 pulse survey |
 | `POST` | `/api/tasks/template` | HR only | Create role-targeted task template & auto-assign matching joiners |
 | `GET` | `/api/hr/overview` | HR only | Phase breakdown, dept averages, `manager_load`, `process_debt`, critical path |
@@ -275,6 +287,8 @@ All `/api/*` endpoints except `/api/demo-users` and `/api/mcp/status` require th
 | `POST` | `/api/action-queue/{action_id}/approve` | HR only | Send via Email MCP (`approved=True`), mark `approved`, audit log |
 | `POST` | `/api/action-queue/{action_id}/dismiss` | HR only | Mark draft `dismissed`, append audit log |
 | `POST` | `/api/briefs/{employee_id}/sync-notion` | Mgr (own) / HR | Save optional `manual_note`, upsert 30/90-day Living Brief in Notion |
+| `GET` | `/api/hr/policies` | HR only | List indexed policy PDFs (chunk count, size, updated time; `403` non-HR) |
+| `POST` | `/api/hr/policies/upload` | HR only | Upload/replace policy PDF (`.pdf`, max 10 MB), delete stale Qdrant chunks, audit log |
 | `GET` | `/api/mcp/status` | Public | Live/simulated/plugin-ready status for all 6 MCP connectors |
 
 ---
