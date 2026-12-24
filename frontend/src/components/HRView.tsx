@@ -87,6 +87,87 @@ const OWNER_LABELS: Record<string, string> = {
   system: "System",
 };
 
+interface RolePreset {
+  label: string;
+  taskKey: string;
+  title: string;
+  description: string;
+  phase: Phase;
+  timelineLabel: string;
+  pillar: Pillar;
+  ownerType: OwnerType;
+  slaDays: number;
+}
+
+const ROLE_PRESETS: Record<string, RolePreset> = {
+  "Product Engineer": {
+    label: "Product Engineer",
+    taskKey: "product_analytics_deepdive",
+    title: "Product Funnel & Telemetry Walkthrough",
+    description: "Review activation funnel metrics, experiment tracking, and event schema standards.",
+    phase: "onboarding",
+    timelineLabel: "Day 12-16",
+    pillar: "build",
+    ownerType: "joiner",
+    slaDays: 16,
+  },
+  "Software Engineer": {
+    label: "Software Engineer",
+    taskKey: "swe_observability_runbook",
+    title: "Production Observability & On-Call Runbook",
+    description: "Walk through service dashboards, alert routing, and incident rollback playbooks.",
+    phase: "onboarding",
+    timelineLabel: "Day 14-18",
+    pillar: "build",
+    ownerType: "joiner",
+    slaDays: 18,
+  },
+  "Customer Success Associate": {
+    label: "Customer Success Associate",
+    taskKey: "cs_ndr_escalation_drill",
+    title: "NDR & Carrier Escalation Shadow Drill",
+    description: "Walk through two live merchant delivery escalations and SLA handoff workflows.",
+    phase: "onboarding",
+    timelineLabel: "Day 10-14",
+    pillar: "connect",
+    ownerType: "joiner",
+    slaDays: 14,
+  },
+  "Talent Acquisition Associate": {
+    label: "Talent Acquisition Associate",
+    taskKey: "ta_hiring_bar_calibration",
+    title: "Hiring Bar & Scorecard Calibration Session",
+    description: "Review structured interview rubrics and debounce candidate feedback loops with hiring leads.",
+    phase: "onboarding",
+    timelineLabel: "Day 10-15",
+    pillar: "connect",
+    ownerType: "joiner",
+    slaDays: 15,
+  },
+  "People Operations Associate": {
+    label: "People Operations Associate",
+    taskKey: "po_hris_audit_checklist",
+    title: "HRIS Data Quality & Compliance Audit",
+    description: "Run a sample PII minimization and Day-1 documentation completeness check.",
+    phase: "onboarding",
+    timelineLabel: "Day 8-12",
+    pillar: "understand",
+    ownerType: "joiner",
+    slaDays: 12,
+  },
+  all: {
+    label: "All Roles",
+    taskKey: "cross_entity_coffee_chat",
+    title: "Cross-Entity Ecosystem Coffee Chat",
+    description: "Connect with one peer from another AceVector entity to map shared customer workflows.",
+    phase: "onboarding",
+    timelineLabel: "Day 10-20",
+    pillar: "connect",
+    ownerType: "joiner",
+    slaDays: 20,
+  },
+};
+
 function formatUtcTimestamp(iso: string): string {
   const hasTz = /(?:Z|[+-]\d{2}:\d{2})$/i.test(iso.trim());
   const normalized = hasTz ? iso.trim() : `${iso.trim().replace(" ", "T")}Z`;
@@ -232,6 +313,21 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
       onToast("danger", msg);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleTargetRoleChange = (role: string) => {
+    setTargetRole(role);
+    const preset = ROLE_PRESETS[role];
+    if (preset) {
+      setTaskKey(preset.taskKey);
+      setTitle(preset.title);
+      setDescription(preset.description);
+      setPhase(preset.phase);
+      setTimelineLabel(preset.timelineLabel);
+      setPillar(preset.pillar);
+      setOwnerType(preset.ownerType);
+      setSlaDays(preset.slaDays);
     }
   };
 
@@ -890,7 +986,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
           </div>
           <form onSubmit={handleCreateTemplate} className="space-y-4">
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
                 <span>Task Key (snake_case)</span>
                 <input
                   required
@@ -899,15 +995,20 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                   className="rw-input w-full font-mono"
                 />
               </label>
-              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
                 <span>Target Role</span>
-                <input
+                <select
                   required
                   value={targetRole}
-                  onChange={(e) => setTargetRole(e.target.value)}
-                  placeholder="all or Product Engineer"
+                  onChange={(e) => handleTargetRoleChange(e.target.value)}
                   className="rw-input w-full"
-                />
+                >
+                  {Object.entries(ROLE_PRESETS).map(([value, preset]) => (
+                    <option key={value} value={value}>
+                      {preset.label}
+                    </option>
+                  ))}
+                </select>
               </label>
             </div>
 
@@ -983,7 +1084,7 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
             </div>
 
             <div className="flex flex-wrap items-center gap-6">
-              <label className="space-y-1 text-[12px] font-medium text-[#57534E]">
+              <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
                 <span>Timeline Label</span>
                 <input
                   value={timelineLabel}
