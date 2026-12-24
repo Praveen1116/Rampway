@@ -70,6 +70,13 @@ const PHASE_LABELS: Record<string, string> = {
   post_onboarding: "Day 30–90",
 };
 
+const OWNER_LABELS: Record<string, string> = {
+  hr: "HR",
+  it: "IT",
+  manager: "Manager",
+  joiner: "Joiner",
+};
+
 export function HRView({ currentUser, onToast }: HRViewProps) {
   const [tab, setTab] = useState<HRTab>("overview");
   const [overview, setOverview] = useState<HROverview | null>(null);
@@ -407,26 +414,35 @@ export function HRView({ currentUser, onToast }: HRViewProps) {
                 <p className="text-[13px] text-[#78716C]">No repeat bottlenecks detected.</p>
               ) : (
                 <ul className="divide-y divide-[#E7E5E4]">
-                  {overview.process_debt.map((d) => (
-                    <li key={d.task_key} className="flex items-center justify-between py-2.5 text-[13px]">
-                      <div>
-                        <div className="font-medium text-[#1C1917]">{d.title}</div>
-                        <div className="text-[11.5px] text-[#78716C] capitalize">
-                          Owner: {d.owner_type} · {d.affected_employee_ids.join(", ")}
+                  {overview.process_debt.map((d) => {
+                    const joinerNameById = new Map(
+                      overview.joiners.map((j) => [j.employee.id, j.employee.name])
+                    );
+                    const affectedNames = d.affected_employee_ids
+                      .map((id) => joinerNameById.get(id) ?? id)
+                      .join(", ");
+                    const ownerLabel = OWNER_LABELS[d.owner_type] ?? d.owner_type;
+                    return (
+                      <li key={d.task_key} className="flex items-center justify-between py-2.5 text-[13px]">
+                        <div>
+                          <div className="font-medium text-[#1C1917]">{d.title}</div>
+                          <div className="text-[11.5px] text-[#78716C]">
+                            Owner: {ownerLabel} · {affectedNames}
+                          </div>
                         </div>
-                      </div>
-                      <span className="rw-badge rw-badge-warning rw-tabular">
-                        <AlertTriangle className="h-3 w-3" />
-                        {d.affected_joiner_count} joiners
-                      </span>
-                    </li>
-                  ))}
+                        <span className="rw-badge rw-badge-warning rw-tabular">
+                          <AlertTriangle className="h-3 w-3" />
+                          {d.affected_joiner_count} joiners
+                        </span>
+                      </li>
+                    );
+                  })}
                 </ul>
               )}
             </div>
 
-            <div className="rw-card p-0 overflow-hidden">
-              <div className="border-b border-[#E7E5E4] px-6 py-4">
+            <div className="rw-card !p-0 overflow-hidden">
+              <div className="border-b border-[#E7E5E4] px-6 pt-6 pb-4">
                 <h2 className="text-[15px] font-semibold text-[#1C1917]">Manager Load</h2>
               </div>
               <table className="w-full text-left text-[13px]">
