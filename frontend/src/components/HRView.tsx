@@ -22,6 +22,7 @@ import {
   RefreshCw,
   ShieldCheck,
   Unlock,
+  Upload,
   X,
 } from "lucide-react";
 import { ApiError, api } from "../api";
@@ -37,6 +38,7 @@ import type {
   NotionSyncResult,
   Phase,
   Pillar,
+  PolicyDoc,
   OwnerType,
   ToastMessage,
 } from "../types";
@@ -48,12 +50,13 @@ interface HRViewProps {
   tabRequest?: { tab: "queue"; seq: number } | null;
 }
 
-type HRTab = "overview" | "queue" | "audit" | "mcp" | "builder";
+type HRTab = "overview" | "queue" | "audit" | "policies" | "mcp" | "builder";
 
 const TABS: Array<{ key: HRTab; label: string }> = [
   { key: "overview", label: "Overview" },
   { key: "queue", label: "Action Queue" },
   { key: "audit", label: "Audit & Governance" },
+  { key: "policies", label: "Policy Docs" },
   { key: "mcp", label: "MCP Hub" },
   { key: "builder", label: "Journey Builder" },
 ];
@@ -159,9 +162,17 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const [overview, setOverview] = useState<HROverview | null>(null);
   const [queue, setQueue] = useState<ActionQueueItem[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [policies, setPolicies] = useState<PolicyDoc[]>([]);
   const [connectors, setConnectors] = useState<MCPConnector[]>([]);
   const [allUsers, setAllUsers] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
+
+  // Policy Docs upload state
+  const [policyReplaceTarget, setPolicyReplaceTarget] = useState<string>("");
+  const [policyFile, setPolicyFile] = useState<File | null>(null);
+  const [uploadingPolicy, setUploadingPolicy] = useState(false);
+  const [policyFeedback, setPolicyFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [policyInputKey, setPolicyInputKey] = useState(0);
 
   const [activeReview, setActiveReview] = useState<AIReview | null>(null);
   const [activeDigest, setActiveDigest] = useState<BundledDigest | null>(null);
@@ -189,18 +200,20 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [ov, q, logs, mcp, users] = await Promise.all([
+      const [ov, q, logs, mcp, users, pols] = await Promise.all([
         api.getHROverview(currentUser.id),
         api.getActionQueue(currentUser.id),
         api.getAuditLogs(currentUser.id),
         api.getMCPStatus(),
         api.getDemoUsers(),
+        api.getPolicies(currentUser.id),
       ]);
       setOverview(ov);
       setQueue(q);
       setAuditLogs(logs);
       setConnectors(mcp);
       setAllUsers(users);
+      setPolicies(pols);
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to load HR data";
       onToast("danger", msg);
@@ -321,6 +334,41 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
       onToast("danger", msg);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleUploadPolicy = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!policyFile) {
+      setPolicyFeedback({ kind: "error", text: "Select a .pdf file to upload." });
+      return;
+    }
+    setUploadingPolicy(true);
+    setPolicyFeedback(null);
+    try {
+      const res = await api.uploadPolicyPdf(
+        policyFile,
+        currentUser.id,
+        policyReplaceTarget || undefined
+      );
+      const summary =
+        res.deleted_chunks > 0 || res.replaced_file
+          ? `Policy updated (${res.source_file}) — Rampway Copilot is now using the latest version.`
+          : `Policy added (${res.source_file}) — Rampway Copilot is now using it for answers and guidance.`;
+      setPolicyFeedback({ kind: "success", text: summary });
+      setPolicyFile(null);
+      setPolicyReplaceTarget("");
+      setPolicyInputKey((k) => k + 1);
+      onToast("success", summary);
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      const msg =
+        err instanceof ApiError ? err.message : "Failed to upload and index policy PDF.";
+      setPolicyFeedback({ kind: "error", text: msg });
+      onToast("danger", msg);
+    } finally {
+      setUploadingPolicy(false);
     }
   };
 
@@ -958,6 +1006,127 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
             </table>
           </div>
         </section>
+      )}
+
+      {/* === TAB: POLICY DOCS === */}
+      {tab === "policies" && (
+        <div className="space-y-6">
+          <section className="rw-card !p-0 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E5E4] px-6 pt-6 pb-4">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">
+                  Policy Knowledge Base
+                </h2>
+                <p className="text-[12px] text-[#78716C]">
+                  Active company policies used by Rampway Copilot for answers and guidance.
+                </p>
+              </div>
+              <span className="rw-badge rw-tabular">{policies.length} PDFs</span>
+            </div>
+
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-[12.5px]">
+                <thead className="border-b border-[#E7E5E4] bg-[#FAFAF9] text-[11.5px] font-medium text-[#78716C]">
+                  <tr>
+                    <th className="px-6 py-3">Filename</th>
+                    <th className="px-4 py-3">Status</th>
+                    <th className="px-4 py-3">Size</th>
+                    <th className="px-6 py-3">Updated (IST)</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[#E7E5E4]">
+                  {policies.map((doc) => (
+                    <tr key={doc.source_file}>
+                      <td className="px-6 py-3 font-mono text-[12px] font-medium text-[#1C1917]">
+                        {doc.source_file}
+                      </td>
+                      <td className="px-4 py-3">
+                        <span className="rw-badge rw-badge-success">Active</span>
+                      </td>
+                      <td className="px-4 py-3 rw-tabular text-[#78716C]">
+                        {doc.size_bytes > 0 ? `${(doc.size_bytes / 1024).toFixed(1)} KB` : "—"}
+                      </td>
+                      <td className="px-6 py-3 rw-tabular text-[#57534E] whitespace-nowrap">
+                        {doc.updated_at ? formatIST(doc.updated_at) : "—"}
+                      </td>
+                    </tr>
+                  ))}
+                  {policies.length === 0 && (
+                    <tr>
+                      <td colSpan={4} className="px-6 py-6 text-center text-[#78716C]">
+                        No policy PDFs indexed yet.
+                      </td>
+                    </tr>
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          <section className="rw-card max-w-2xl space-y-4">
+            <div>
+              <h3 className="text-[14px] font-semibold text-[#1C1917]">Upload or Replace Policy PDF</h3>
+              <p className="text-[12px] text-[#78716C]">
+                PDF only (max 10 MB, readable text required). Replacing a document immediately updates Copilot to use the latest version.
+              </p>
+            </div>
+
+            <form onSubmit={handleUploadPolicy} className="space-y-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
+                  <span>Action</span>
+                  <select
+                    value={policyReplaceTarget}
+                    onChange={(e) => setPolicyReplaceTarget(e.target.value)}
+                    className="rw-input w-full"
+                  >
+                    <option value="">Add as new policy</option>
+                    {policies.map((doc) => (
+                      <option key={doc.source_file} value={doc.source_file}>
+                        Replace: {doc.source_file}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+
+                <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
+                  <span>Policy PDF</span>
+                  <input
+                    key={policyInputKey}
+                    type="file"
+                    accept=".pdf,application/pdf"
+                    onChange={(e) => {
+                      setPolicyFile(e.target.files?.[0] ?? null);
+                      setPolicyFeedback(null);
+                    }}
+                    className="rw-input w-full py-1.5 text-[12px]"
+                  />
+                </label>
+              </div>
+
+              {policyFeedback && (
+                <div
+                  className={
+                    policyFeedback.kind === "success"
+                      ? "rounded-lg border border-[#D9F99D] bg-[#F7FEE7] px-4 py-2.5 text-[12.5px] font-medium text-[#3F6212]"
+                      : "rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] font-medium text-[#991B1B]"
+                  }
+                >
+                  {policyFeedback.text}
+                </div>
+              )}
+
+              <button
+                type="submit"
+                disabled={uploadingPolicy || !policyFile}
+                className="rw-btn-primary"
+              >
+                <Upload className="h-3.5 w-3.5" />
+                {uploadingPolicy ? "Updating Policy…" : "Upload & Update Policy"}
+              </button>
+            </form>
+          </section>
+        </div>
       )}
 
       {/* === TAB: MCP HUB === */}

@@ -3,9 +3,10 @@
 import json
 import re
 from datetime import datetime
+from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import APIRouter, Body, Depends, HTTPException, status
+from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, status
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -26,7 +27,12 @@ from backend.models import (
     TaskTemplate,
     utcnow,
 )
-from backend.rag import get_dense_model, hybrid_search
+from backend.rag import (
+    get_dense_model,
+    hybrid_search,
+    list_indexed_policies,
+    replace_policy_pdf_bytes,
+)
 from backend.routes import (
     _append_audit,
     _assert_can_view_employee,
@@ -876,4 +882,91 @@ def sync_living_brief_to_notion(
 @ai_router.get("/mcp/status")
 def mcp_status() -> list[dict[str, str]]:
     return get_mcp_registry_status()
+
+
+_MAX_POLICY_PDF_BYTES = 10 * 1024 * 1024  # 10 MB
+
+
+@ai_router.get("/hr/policies")
+def hr_list_policies(
+    user: Employee = Depends(get_current_user),
+) -> list[dict[str, Any]]:
+    _require_hr(user)
+    return list_indexed_policies()
+
+
+@ai_router.post("/hr/policies/upload")
+async def hr_upload_policy(
+    file: UploadFile = File(...),
+    replace_source_file: Optional[str] = Form(default=None),
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+
+    raw_filename = Path(file.filename or "").name
+    if not raw_filename or not raw_filename.lower().endswith(".pdf"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Only .pdf files are allowed.",
+        )
+
+    safe_name = re.sub(r"[^A-Za-z0-9._-]+", "_", raw_filename).strip("._")
+    if not safe_name.lower().endswith(".pdf"):
+        safe_name = f"{safe_name}.pdf" if safe_name else ""
+    if not safe_name or safe_name == ".pdf":
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Invalid PDF filename.",
+        )
+
+    pdf_bytes = await file.read()
+    if not pdf_bytes:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Uploaded PDF file is empty.",
+        )
+    if len(pdf_bytes) > _MAX_POLICY_PDF_BYTES:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="PDF exceeds the 10 MB size limit.",
+        )
+    if not pdf_bytes.lstrip().startswith(b"%PDF-"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="File content does not appear to be a valid PDF.",
+        )
+
+    safe_replace = Path(replace_source_file).name.strip() if (replace_source_file and replace_source_file.strip()) else None
+
+    try:
+        result = replace_policy_pdf_bytes(
+            pdf_bytes=pdf_bytes,
+            source_file=safe_name,
+            replace_source_file=safe_replace,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc))
+
+    is_update = bool(safe_replace or result["deleted_chunks"] > 0)
+    action_name = "policy_pdf_updated" if is_update else "policy_pdf_added"
+
+    _append_audit(
+        db,
+        actor=user,
+        action=action_name,
+        target_type="policy_pdf",
+        target_id=result["source_file"],
+        pii_masked=True,
+        details={
+            "source_file": result["source_file"],
+            "replaced_file": result["replaced_file"],
+            "deleted_chunks": result["deleted_chunks"],
+            "chunks_indexed": result["chunks_indexed"],
+            "pages": result["pages"],
+        },
+    )
+    db.commit()
+
+    return {**result, "action": action_name}
 

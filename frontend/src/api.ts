@@ -11,6 +11,8 @@ import type {
   HROverview,
   MCPConnector,
   NotionSyncResult,
+  PolicyDoc,
+  PolicyUploadResult,
   Survey,
   SurveyType,
   TaskStatus,
@@ -174,5 +176,43 @@ export const api = {
   },
 
   getMCPStatus: () => apiFetch<MCPConnector[]>("/api/mcp/status"),
+
+  getPolicies: (userId: string) =>
+    apiFetch<PolicyDoc[]>("/api/hr/policies", { userId }),
+
+  uploadPolicyPdf: async (
+    file: File,
+    userId: string,
+    replaceSourceFile?: string
+  ): Promise<PolicyUploadResult> => {
+    const form = new FormData();
+    form.append("file", file);
+    if (replaceSourceFile) {
+      form.append("replace_source_file", replaceSourceFile);
+    }
+    let res: Response;
+    try {
+      res = await fetch(`${API_BASE_URL}/api/hr/policies/upload`, {
+        method: "POST",
+        headers: { "x-demo-user-id": userId },
+        body: form,
+      });
+    } catch {
+      throw new ApiError(0, `Cannot reach backend at ${API_BASE_URL}. Is FastAPI running?`);
+    }
+    if (!res.ok) {
+      let message = `Upload failed (${res.status})`;
+      try {
+        const body = await res.json();
+        if (body?.detail) {
+          message = typeof body.detail === "string" ? body.detail : JSON.stringify(body.detail);
+        }
+      } catch {
+        // Keep default message
+      }
+      throw new ApiError(res.status, message);
+    }
+    return res.json() as Promise<PolicyUploadResult>;
+  },
 };
 

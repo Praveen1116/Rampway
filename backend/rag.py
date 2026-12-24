@@ -1,8 +1,10 @@
 """Hybrid RAG module using Qdrant (HNSW + BM25 via RRF), fastembed, and pypdf."""
 
+import io
 import os
 import re
 import uuid
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -223,6 +225,196 @@ def index_policy_pdfs(docs_dir: str = "docs", recreate: bool = False) -> dict[st
         "mode": mode,
         "files_indexed": len(pdf_files),
         "chunks_indexed": len(records),
+        "total_points": total_points,
+    }
+
+
+def _resolve_docs_dir(docs_dir: str = "docs") -> Path:
+    target_dir = Path(docs_dir)
+    if not target_dir.is_absolute() and not target_dir.exists():
+        target_dir = _REPO_ROOT / docs_dir
+    target_dir.mkdir(parents=True, exist_ok=True)
+    return target_dir
+
+
+def list_indexed_policies(docs_dir: str = "docs") -> list[dict[str, Any]]:
+    """Return currently indexed policy PDFs with chunk count, size, and last-updated time."""
+    target_dir = _resolve_docs_dir(docs_dir)
+    client, mode = get_qdrant_client()
+
+    chunk_counts: dict[str, int] = {}
+    if client.collection_exists(COLLECTION_NAME):
+        offset = None
+        while True:
+            pts, offset = client.scroll(
+                collection_name=COLLECTION_NAME,
+                limit=500,
+                offset=offset,
+                with_payload=["source_file"],
+                with_vectors=False,
+            )
+            for pt in pts:
+                sf = str((pt.payload or {}).get("source_file", "")).strip()
+                if sf:
+                    chunk_counts[sf] = chunk_counts.get(sf, 0) + 1
+            if offset is None:
+                break
+
+    disk_files = {p.name: p for p in target_dir.glob("*.pdf")}
+    all_names = sorted(set(chunk_counts.keys()) | set(disk_files.keys()))
+
+    results: list[dict[str, Any]] = []
+    for name in all_names:
+        pdf_path = disk_files.get(name)
+        size_bytes = 0
+        updated_at = None
+        if pdf_path is not None and pdf_path.exists():
+            stat = pdf_path.stat()
+            size_bytes = stat.st_size
+            updated_at = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat()
+        results.append(
+            {
+                "source_file": name,
+                "chunk_count": chunk_counts.get(name, 0),
+                "size_bytes": size_bytes,
+                "updated_at": updated_at,
+                "mode": mode,
+            }
+        )
+    return results
+
+
+def extract_pdf_chunks(pdf_bytes: bytes, source_file: str) -> tuple[int, list[dict[str, Any]]]:
+    """Validate and chunk a PDF from raw bytes using the existing boundary-safe chunker."""
+    try:
+        reader = PdfReader(io.BytesIO(pdf_bytes))
+        page_count = len(reader.pages)
+    except Exception as exc:
+        raise ValueError(f"Invalid or unreadable PDF: {exc}") from exc
+
+    if page_count == 0:
+        raise ValueError("Uploaded PDF has no pages.")
+
+    records: list[dict[str, Any]] = []
+    for page_num, page in enumerate(reader.pages, start=1):
+        raw_text = page.extract_text() or ""
+        for chunk_idx, chunk in enumerate(_chunk_text(raw_text)):
+            records.append(
+                {
+                    "id": _deterministic_id(source_file, page_num, chunk_idx),
+                    "source_file": source_file,
+                    "page": page_num,
+                    "chunk_index": chunk_idx,
+                    "text": chunk,
+                }
+            )
+    if not records:
+        raise ValueError("Uploaded PDF contains no extractable text.")
+    return page_count, records
+
+
+def _delete_policy_points(client: QdrantClient, source_file: str) -> int:
+    if not client.collection_exists(COLLECTION_NAME):
+        return 0
+    flt = models.Filter(
+        must=[
+            models.FieldCondition(
+                key="source_file",
+                match=models.MatchValue(value=source_file),
+            )
+        ]
+    )
+    existing_count = client.count(
+        collection_name=COLLECTION_NAME,
+        count_filter=flt,
+        exact=True,
+    ).count
+    if existing_count > 0:
+        client.delete(
+            collection_name=COLLECTION_NAME,
+            points_selector=models.FilterSelector(filter=flt),
+        )
+    return existing_count
+
+
+def replace_policy_pdf_bytes(
+    pdf_bytes: bytes,
+    source_file: str,
+    replace_source_file: str | None = None,
+    docs_dir: str = "docs",
+) -> dict[str, Any]:
+    """Validate, embed, and upsert a policy PDF, removing stale chunks on replace.
+
+    Validates and embeds the new PDF BEFORE deleting old chunks or touching disk.
+    """
+    safe_name = Path(source_file).name
+    safe_replace = Path(replace_source_file).name if replace_source_file else None
+    target_dir = _resolve_docs_dir(docs_dir)
+
+    # 1. Validate & chunk BEFORE touching existing Qdrant points or files
+    page_count, records = extract_pdf_chunks(pdf_bytes, safe_name)
+
+    # 2. Embed dense + sparse vectors BEFORE deleting old points
+    texts = [r["text"] for r in records]
+    dense_vectors = list(_get_dense_model().embed(texts))
+    sparse_vectors = list(_get_sparse_model().embed(texts))
+
+    points = [
+        models.PointStruct(
+            id=rec["id"],
+            vector={
+                "dense": d_vec.tolist(),
+                "sparse": models.SparseVector(
+                    indices=s_vec.indices.tolist(),
+                    values=s_vec.values.tolist(),
+                ),
+            },
+            payload={
+                "source_file": rec["source_file"],
+                "page": rec["page"],
+                "chunk_index": rec["chunk_index"],
+                "text": rec["text"],
+            },
+        )
+        for rec, d_vec, s_vec in zip(records, dense_vectors, sparse_vectors)
+    ]
+
+    # 3. Delete stale Qdrant points for target & replaced filenames
+    client, mode = get_qdrant_client()
+    _ensure_collection(client, mode)
+
+    targets_to_clear: list[str] = []
+    if safe_replace:
+        targets_to_clear.append(safe_replace)
+    if safe_name not in targets_to_clear:
+        targets_to_clear.append(safe_name)
+
+    deleted_chunks = 0
+    for target in targets_to_clear:
+        deleted_chunks += _delete_policy_points(client, target)
+
+    # 4. Write new PDF file & remove old file if replaced under a different name
+    dest_path = (target_dir / safe_name).resolve()
+    if dest_path.parent != target_dir.resolve():
+        raise ValueError("Invalid target filename.")
+    dest_path.write_bytes(pdf_bytes)
+
+    if safe_replace and safe_replace != safe_name:
+        old_path = (target_dir / safe_replace).resolve()
+        if old_path.parent == target_dir.resolve() and old_path.exists():
+            old_path.unlink()
+
+    # 5. Upsert fresh points
+    client.upsert(collection_name=COLLECTION_NAME, points=points)
+    total_points = client.count(collection_name=COLLECTION_NAME, exact=True).count
+
+    return {
+        "mode": mode,
+        "source_file": safe_name,
+        "replaced_file": safe_replace,
+        "pages": page_count,
+        "deleted_chunks": deleted_chunks,
+        "chunks_indexed": len(points),
         "total_points": total_points,
     }
 

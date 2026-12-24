@@ -200,7 +200,7 @@ export interface DraftEmail {
 
 export interface AIReview {
   employee_id: string;
-  mode: "groq_live" | "offline_fallback";
+  mode: "groq_live" | "fallback_live" | "offline_fallback";
   orchestration: string;
   pii_masked: boolean;
   masked_prompt_preview: string;
@@ -218,7 +218,7 @@ export interface AIReview {
 export interface BundledDigest {
   manager_id: string;
   manager_name: string;
-  mode: "groq_live" | "offline_fallback";
+  mode: "groq_live" | "fallback_live" | "offline_fallback";
   pii_masked: boolean;
   masked_prompt_preview: string;
   bundled_employee_ids: string[];
@@ -233,7 +233,7 @@ export interface BundledDigest {
 export interface CopilotResponse {
   answer: string;
   citations: Citation[];
-  mode: "groq_live" | "offline_fallback" | "safety_escalation";
+  mode: "groq_live" | "fallback_live" | "offline_fallback" | "safety_escalation";
   pii_masked: boolean;
   masked_prompt_preview: string;
   safety_escalated: boolean;
@@ -269,6 +269,25 @@ export interface MCPConnector {
   mode: "live" | "simulated" | "plugin_ready";
   access: string;
   description: string;
+}
+
+export interface PolicyDoc {
+  source_file: string;
+  chunk_count: number;
+  size_bytes: number;
+  updated_at: string | null;
+  mode: string;
+}
+
+export interface PolicyUploadResult {
+  mode: string;
+  source_file: string;
+  replaced_file: string | null;
+  pages: number;
+  deleted_chunks: number;
+  chunks_indexed: number;
+  total_points: number;
+  action: "policy_pdf_added" | "policy_pdf_updated";
 }
 
 export interface TaskTemplateCreateInput {

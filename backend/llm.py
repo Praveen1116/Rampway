@@ -94,8 +94,22 @@ def _build_provider_chain(primary_model: str) -> list[tuple[OpenAI, str, str]]:
     return chain
 
 
+def _strip_code_fences(raw_content: str) -> str:
+    """Safely strip leading/trailing markdown code fences (e.g. ```json ... ```)."""
+    text = (raw_content or "").strip()
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].lstrip().startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    return text
+
+
 def _parse_structured_json(raw_content: str, json_schema: dict[str, Any]) -> dict[str, Any]:
-    parsed = json.loads(raw_content or "{}")
+    cleaned = _strip_code_fences(raw_content)
+    parsed = json.loads(cleaned or "{}")
     if not isinstance(parsed, dict):
         raise ValueError("Structured response must be a JSON object")
     required = json_schema.get("required") or []

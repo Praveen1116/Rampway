@@ -21,7 +21,8 @@ Most onboarding tools are either static checkbox trackers or chat wrappers aroun
   - Agents **only analyze and draft** — every external email lands in `action_queue` (`pending_approval`) until HR explicitly approves.
   - **Bundled Manager Digest (`run_bundled_manager_digest`):** Zero-Spam Rule — combines all pending items across a manager's direct reports into a single draft email.
 - **Nudge Joiner (`POST /api/ai/nudge-joiner/{employee_id}`):** Deterministic, zero-LLM reminder draft containing **only** the joiner's own pending/overdue `owner_type == "joiner"` tasks. Skips queueing if none remain. Strictly excludes `health_score`, `manager_load`, and internal HR/manager notes.
-- **Rampway Copilot (`POST /api/ai/copilot`):** Role-aware Q&A grounded via Qdrant Hybrid RAG, with UI navigation directions (never guesses missing live task status), zero-LLM greeting/thanks responses (`assistant_intro`), hard POSH safety escalation, 2-layer zero-Groq prompt-injection defense, reversible PII masking, and an expandable `View Masked Prompt` inspector (up to 2,000 chars, masked question shown first).
+- **Rampway Copilot (`POST /api/ai/copilot`):** Role-aware Q&A grounded via Qdrant Hybrid RAG, with UI navigation directions (never guesses missing live task status), zero-LLM greeting/thanks responses (`assistant_intro`), hard POSH safety escalation, 2-layer zero-Groq prompt-injection defense, reversible PII masking, an expandable `View Masked Prompt` inspector (up to 2,000 chars, masked question shown first), and strict per-user daily `localStorage` persistence (`rampway_copilot_${userId}_${istDate}`) with a `Clear` button.
+- **DueNotifications & TodaysFocusCard (deterministic frontend):** Header Bell popover listing strictly self-owned overdue/compliance/approval items with an in-memory dismissible top-right toast (`dismissedToastUsers` in `App.tsx`, hidden while popover is open), plus a top-3 unblocked `TodaysFocusCard` with one-click, nonce-guarded `"Plan with Copilot"` prompts.
 - **MCP Hub (`backend/mcp_clients.py`):**
   - `notion` — idempotent upsert of 30/90-day Living Brief child pages under `NOTION_PARENT_PAGE_ID` (persists HR/manager `manual_note` entries with resolved display names).
   - `email` — Resend HTTPS API (or stdlib SMTP) with `DEMO_EMAIL_OVERRIDE` redirect support returning both `to` and `delivered_to`.
@@ -59,7 +60,7 @@ flowchart LR
 ### Deterministic Logic vs. LLM
 
 - **Kept strictly in Python (zero LLM):** All progress percentages, Two-Sided Scores, `health_score` penalties, `critical_path_blockers`, `process_debt`, `manager_load`, `sensitive_access_status` (`LOCKED`/`UNLOCKED`), RBAC enforcement, PII masking/unmasking, POSH safety bypass, Layer-1/Layer-2 prompt-injection checks, Nudge Joiner drafts, email sign-off/markdown sanitization, and `approved=True` MCP guardrails.
-- **Sent to Groq (only after `mask_pii()`):** Executive review synthesis & draft email phrasing in `synthesis_action_agent`, bundled digest prose in `run_bundled_manager_digest`, and grounded conversational answers in `/api/ai/copilot`. Every call falls back deterministically to `offline_fallback` if `GROQ_API_KEY` is unset, errors, or times out (15s).
+- **Sent to Groq (only after `mask_pii()`):** Executive review synthesis & draft email phrasing in `synthesis_action_agent`, bundled digest prose in `run_bundled_manager_digest`, and grounded conversational answers in `/api/ai/copilot`. Chain order: primary Groq (`groq_live`) → optional secondary OpenAI-compatible LLM (`fallback_live`, with `json_schema` → `json_object` degrade and code-fence stripping) → deterministic `offline_fallback` (15s timeout).
 
 ---
 
@@ -131,13 +132,17 @@ Rampway/
         ├── api.ts               # apiFetch with x-demo-user-id header & typed ApiError
         ├── index.css            # Warm Minimalist Ops tokens (.rw-card, .rw-btn-*, .rw-badge*, cursor rules)
         ├── types.ts             # TypeScript interfaces aligned with backend schemas
-        ├── utils/format.ts      # formatIST() (Asia/Kolkata) & formatLabel() acronym casing
+        ├── utils/
+        │   ├── format.ts        # formatIST(), getTodayIST() (Asia/Kolkata) & formatLabel() casing
+        │   └── priority.ts      # Unblocked focus ranking, due items, & Plan with Copilot prompt builders
         └── components/
-            ├── TopBar.tsx       # Wordmark, demo-mode pill, identity switcher, Copilot button
+            ├── TopBar.tsx       # Wordmark, demo-mode pill, identity switcher, Bell, Copilot button
+            ├── DueNotifications.tsx # Role-scoped Bell popover & in-memory dismissible due toast
+            ├── TodaysFocusCard.tsx  # Top-3 unblocked self-owned focus card + "Plan with Copilot"
             ├── JoinerView.tsx   # Joiner dashboard, ownership-enforced tasks, survey, DSAR modal
             ├── ManagerView.tsx  # Cohort table, AI Review, Notion modal, Nudge, priority-sorted tasks
             ├── HRView.tsx       # Overview charts, Action Queue, Audit Log, MCP Hub, Journey Builder
-            └── CopilotDrawer.tsx # Slide-over grounded Copilot with citations, safety & masked prompt UI
+            └── CopilotDrawer.tsx # Slide-over grounded Copilot with daily per-user persistence & safety UI
 ```
 
 ---
@@ -158,6 +163,7 @@ cp .env.example .env
 
 Keys defined in `.env.example`:
 - `GROQ_API_KEY`, `GROQ_MODEL_FAST` (`openai/gpt-oss-20b`), `GROQ_MODEL_SMART` (`openai/gpt-oss-120b`)
+- `FALLBACK_LLM_API_KEY`, `FALLBACK_LLM_BASE_URL` (`https://api.groq.com/openai/v1`), `FALLBACK_LLM_MODEL` *(optional secondary OpenAI-compatible provider; returns `mode: "fallback_live"`)*
 - `QDRANT_URL` (`http://localhost:6333`), `QDRANT_API_KEY`
 - `NOTION_API_KEY`, `NOTION_PARENT_PAGE_ID`
 - `EMAIL_PROVIDER` (`resend` or `smtp`), `EMAIL_API_KEY`, `DEMO_EMAIL_FROM`, `DEMO_EMAIL_OVERRIDE`
@@ -207,7 +213,7 @@ Keys defined in `.env.example`:
 
 ### Offline Fallback Behavior
 The entire app runs without any external API keys:
-- No `GROQ_API_KEY` → `backend/llm.py` returns deterministic structured/text responses tagged `mode: "offline_fallback"`.
+- No `GROQ_API_KEY` (and no `FALLBACK_LLM_API_KEY`) → `backend/llm.py` returns deterministic structured/text responses tagged `mode: "offline_fallback"`. If only the secondary key is set or primary fails, it serves `mode: "fallback_live"`.
 - No Qdrant server on `QDRANT_URL` → `backend/rag.py` switches to local disk (`./qdrant_storage`) tagged `mode: "local_fallback"`.
 - No Notion / Email credentials → `backend/mcp_clients.py` returns `status: "simulated"` with full preview blocks/envelope.
 
@@ -278,6 +284,5 @@ All `/api/*` endpoints except `/api/demo-users` and `/api/mcp/status` require th
 - **PII masking coverage:** `backend/pii.py` uses deterministic regexes plus seeded DB names; it will miss arbitrary free-text names or custom IDs inside PDFs or unseeded notes. *Next:* Add a local NER layer (e.g., Microsoft Presidio / spaCy) ahead of Groq calls.
 - **Notion upsert strategy:** `sync_brief_to_notion()` clears and re-appends all child blocks on an existing `child_page`. *Next:* Switch to structured Notion database rows or block-level diffing to avoid unnecessary API churn and rate limits.
 - **Demo auth & database:** Authentication uses an `x-demo-user-id` header with SQLite (no migrations). *Next:* Replace with OIDC/SSO + signed JWTs, Alembic migrations, and PostgreSQL.
-- **Task-owner write enforcement:** The Joiner UI hides edit dropdowns on company-owned tasks, but `PATCH /api/tasks/{task_id}` currently checks only `_assert_can_view_employee` rather than verifying `tpl.owner_type == "joiner"` server-side for joiner actors. *Next:* Enforce owner-level write checks inside `routes.py`.
 - **Prompt-injection Layer 2 scope:** Cosine threshold `0.70` is calibrated against 8 English canonical phrases. *Next:* Expand multilingual/adversarial test sets and add an offline classifier benchmark.
 - **MCP transport layer:** `backend/mcp_clients.py` calls Notion and Resend HTTPS/SMTP APIs directly, and `hrms`, `lms`, `calendar`, and `github` are registry stubs (`plugin_ready`). *Next:* Wrap each adapter behind stdio/Streamable HTTP MCP servers with scoped OAuth tokens.

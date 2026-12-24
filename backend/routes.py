@@ -227,6 +227,11 @@ def update_task(
     _assert_can_view_employee(user, emp)
 
     tpl = db.query(TaskTemplate).filter_by(task_key=task.task_key).first()
+    if user.role_type == "joiner" and tpl is not None and tpl.owner_type != "joiner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Joiners can only update joiner-owned tasks",
+        )
     old_status = task.status
     changes: dict[str, object] = {"task_key": task.task_key}
 

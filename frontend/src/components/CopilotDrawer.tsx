@@ -284,7 +284,9 @@ export function CopilotDrawer({
                           ? "rw-badge rw-badge-warning"
                           : response.mode === "groq_live"
                             ? "rw-badge rw-badge-success"
-                            : "rw-badge"
+                            : response.mode === "fallback_live"
+                              ? "rw-badge rw-badge-accent"
+                              : "rw-badge"
                     }
                   >
                     {modeLabel}
