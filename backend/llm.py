@@ -1,7 +1,9 @@
 """Groq LLM wrapper (OpenAI-compatible SDK) with DPDP PII masking and offline fallback."""
 
 import json
+import logging
 import os
+import re
 import time
 from collections.abc import Callable
 from typing import Any
@@ -12,6 +14,19 @@ from openai import OpenAI
 from backend.pii import mask_pii, unmask_pii
 
 load_dotenv()
+
+logger = logging.getLogger("rampway.llm")
+
+_KEY_REDACT_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]+|\b(?:gsk|sk|pk|re|ntn)_[A-Za-z0-9_\-]{6,})",
+    re.IGNORECASE,
+)
+
+
+def _safe_err(exc: Exception) -> str:
+    msg = " ".join(str(exc).split())
+    msg = _KEY_REDACT_RE.sub("[REDACTED]", msg)
+    return f"{type(exc).__name__}: {msg[:180]}"
 
 GROQ_BASE_URL = "https://api.groq.com/openai/v1"
 GROQ_MODEL_FAST = os.getenv("GROQ_MODEL_FAST") or "openai/gpt-oss-20b"
@@ -147,7 +162,17 @@ def _call_structured_on_provider(
                 },
             },
         )
-        return _parse_structured_json(response.choices[0].message.content or "{}", json_schema)
+        choice = response.choices[0] if response.choices else None
+        finish_reason = getattr(choice, "finish_reason", None)
+        content = ((choice.message.content if choice and choice.message else None) or "").strip()
+        if not content:
+            logger.warning(
+                "LLM structured call returned empty content (model=%s, finish_reason=%s)",
+                model,
+                finish_reason,
+            )
+            raise ValueError(f"Empty structured response (finish_reason={finish_reason})")
+        return _parse_structured_json(content, json_schema)
     except Exception:
         if not allow_json_object_degrade:
             raise
@@ -165,7 +190,17 @@ def _call_structured_on_provider(
             ],
             response_format={"type": "json_object"},
         )
-        return _parse_structured_json(response.choices[0].message.content or "{}", json_schema)
+        choice = response.choices[0] if response.choices else None
+        finish_reason = getattr(choice, "finish_reason", None)
+        content = ((choice.message.content if choice and choice.message else None) or "").strip()
+        if not content:
+            logger.warning(
+                "LLM structured fallback returned empty content (model=%s, finish_reason=%s)",
+                model,
+                finish_reason,
+            )
+            raise ValueError(f"Empty structured response (finish_reason={finish_reason})")
+        return _parse_structured_json(content, json_schema)
 
 
 def _envelope(
@@ -220,8 +255,14 @@ def call_groq_structured(
             )
             unmasked = _unmask_recursive(parsed, reverse_map)
             return _envelope(unmasked, mode, provider_model, masked_user, pii_masked, started)
-        except Exception:
-            # Never expose provider API keys or tracebacks; continue cleanly to next tier
+        except Exception as exc:
+            # Never expose provider API keys or tracebacks; log reason and fall through cleanly
+            logger.warning(
+                "LLM structured provider failed (mode=%s, model=%s): %s — falling back",
+                mode,
+                provider_model,
+                _safe_err(exc),
+            )
             continue
 
     fallback_data = fallback_fn(user_prompt) if fallback_fn else {}
@@ -235,11 +276,12 @@ def call_groq_text(
     model_tier: str = "fast",
     fallback_fn: Callable[[str], str] | None = None,
     temperature: float = 0.2,
-    max_tokens: int = 512,
+    max_tokens: int = 1024,
 ) -> dict[str, Any]:
     """Call primary Groq -> optional secondary LLM -> deterministic offline fallback.
 
-    PII masking always runs once before any provider call.
+    PII masking always runs once before any provider call. Empty/whitespace replies
+    are never accepted as live successes.
     """
     started = time.perf_counter()
     model = _resolve_model(model_tier)
@@ -258,14 +300,38 @@ def call_groq_text(
                     {"role": "user", "content": masked_user},
                 ],
             )
-            raw_content = (response.choices[0].message.content or "").strip()
-            unmasked = unmask_pii(raw_content, reverse_map)
+            choice = response.choices[0] if response.choices else None
+            finish_reason = getattr(choice, "finish_reason", None)
+            raw_content = ((choice.message.content if choice and choice.message else None) or "").strip()
+            if not raw_content:
+                logger.warning(
+                    "LLM text call returned empty content (mode=%s, model=%s, finish_reason=%s) — falling back",
+                    mode,
+                    provider_model,
+                    finish_reason,
+                )
+                continue
+            unmasked = unmask_pii(raw_content, reverse_map).strip()
+            if not unmasked:
+                logger.warning(
+                    "LLM text call became empty after unmasking (mode=%s, model=%s, finish_reason=%s) — falling back",
+                    mode,
+                    provider_model,
+                    finish_reason,
+                )
+                continue
             return _envelope(unmasked, mode, provider_model, masked_user, pii_masked, started)
-        except Exception:
-            # Never expose provider API keys or tracebacks; continue cleanly to next tier
+        except Exception as exc:
+            # Never expose provider API keys or tracebacks; log reason and fall through cleanly
+            logger.warning(
+                "LLM text provider failed (mode=%s, model=%s): %s — falling back",
+                mode,
+                provider_model,
+                _safe_err(exc),
+            )
             continue
 
-    fallback_text = fallback_fn(user_prompt) if fallback_fn else ""
+    fallback_text = (fallback_fn(user_prompt) if fallback_fn else "").strip()
     return _envelope(fallback_text, "offline_fallback", model, masked_user, pii_masked, started)
 
 

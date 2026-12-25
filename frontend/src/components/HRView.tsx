@@ -13,6 +13,9 @@ import {
   BookOpen,
   Calendar,
   Check,
+  ChevronDown,
+  ChevronUp,
+  Clock,
   Database,
   FileText,
   GitBranch,
@@ -32,6 +35,7 @@ import type {
   ActionQueueItem,
   AuditLog,
   BundledDigest,
+  DemoClock,
   Employee,
   HROverview,
   MCPConnector,
@@ -41,6 +45,7 @@ import type {
   Pillar,
   PolicyDoc,
   OwnerType,
+  SweepSummary,
   ToastMessage,
 } from "../types";
 
@@ -76,6 +81,55 @@ const PHASE_LABELS: Record<string, string> = {
   onboarding: "Day 1–30",
   post_onboarding: "Day 30–90",
 };
+
+type QueueFilter = "pending_approval" | "failed" | "approved" | "dismissed";
+
+const QUEUE_FILTERS: Array<{ key: QueueFilter; label: string }> = [
+  { key: "pending_approval", label: "Pending" },
+  { key: "failed", label: "Failed" },
+  { key: "approved", label: "Approved" },
+  { key: "dismissed", label: "Dismissed" },
+];
+
+const ACTION_TYPE_LABELS: Record<string, string> = {
+  overdue_reminder_bundle: "Reminder Bundle",
+  overdue_escalation_hr: "HR Escalation",
+  negative_survey_hr_review: "Confidential HR Review",
+  ai_review: "AI Review",
+  manager_digest: "Manager Digest",
+  joiner_nudge: "Joiner Nudge",
+};
+
+function formatDemoDate(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return iso;
+  return dt.toLocaleDateString("en-IN", {
+    day: "2-digit",
+    month: "short",
+    year: "numeric",
+    timeZone: "UTC",
+  });
+}
+
+function summarizeSweep(s: SweepSummary): string {
+  const parts: string[] = [];
+  const totalBundles = s.bundles_created + s.bundles_updated;
+  const totalEsc = s.escalations_created + s.escalations_updated;
+  if (totalBundles > 0) {
+    parts.push(
+      `${totalBundles} bundled reminder${totalBundles !== 1 ? "s" : ""} ready`
+    );
+  }
+  if (totalEsc > 0) {
+    parts.push(
+      `${totalEsc} escalation${totalEsc !== 1 ? "s" : ""} flagged`
+    );
+  }
+  if (parts.length === 0) {
+    return "No qualifying root-cause overdue tasks.";
+  }
+  return parts.join(" · ");
+}
 
 interface RolePreset {
   label: string;
@@ -181,6 +235,11 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const [activeNotion, setActiveNotion] = useState<NotionSyncResult | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [queueError, setQueueError] = useState<string | null>(null);
+  const [queueFilter, setQueueFilter] = useState<QueueFilter>("pending_approval");
+  const [expandedQueueIds, setExpandedQueueIds] = useState<Set<number>>(() => new Set());
+  const [demoClock, setDemoClock] = useState<DemoClock | null>(null);
+  const [sweepBanner, setSweepBanner] = useState<string | null>(null);
+  const [clockBusy, setClockBusy] = useState<string | null>(null);
   const [notionTarget, setNotionTarget] = useState<{ id: string; name: string } | null>(null);
   const [notionNote, setNotionNote] = useState("");
 
@@ -203,7 +262,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [ov, q, logs, mcp, toolsRes, users, pols] = await Promise.all([
+      const [ov, q, logs, mcp, toolsRes, users, pols, clk] = await Promise.all([
         api.getHROverview(currentUser.id),
         api.getActionQueue(currentUser.id),
         api.getAuditLogs(currentUser.id),
@@ -217,6 +276,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
         })),
         api.getDemoUsers(),
         api.getPolicies(currentUser.id),
+        api.getDemoClock(currentUser.id).catch(() => null),
       ]);
       setOverview(ov);
       setQueue(q);
@@ -225,6 +285,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
       setMcpTools(toolsRes);
       setAllUsers(users);
       setPolicies(pols);
+      setDemoClock(clk);
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to load HR data";
       onToast("danger", msg);
@@ -350,6 +411,75 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
       onToast("danger", msg);
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const toggleExpanded = (id: number) => {
+    setExpandedQueueIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleRunSweep = async () => {
+    setClockBusy("sweep");
+    setQueueError(null);
+    try {
+      const res = await api.runOverdueSweep(currentUser.id);
+      const summary = summarizeSweep(res);
+      setSweepBanner(summary);
+      setQueueFilter("pending_approval");
+      onToast("success", summary);
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Overdue sweep failed";
+      setQueueError(msg);
+      onToast("danger", msg);
+    } finally {
+      setClockBusy(null);
+    }
+  };
+
+  const handleAdvanceClock = async () => {
+    setClockBusy("advance");
+    setQueueError(null);
+    try {
+      const res = await api.advanceDemoClock(currentUser.id, 2);
+      const summary = summarizeSweep(res.sweep);
+      setDemoClock({ demo_now: res.demo_now, offset_days: res.offset_days });
+      setSweepBanner(`Simulated +2 days (${formatDemoDate(res.demo_now)}) · ${summary}`);
+      setQueueFilter("pending_approval");
+      onToast("success", summary);
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to advance demo clock";
+      setQueueError(msg);
+      onToast("danger", msg);
+    } finally {
+      setClockBusy(null);
+    }
+  };
+
+  const handleResetClock = async () => {
+    setClockBusy("reset");
+    setQueueError(null);
+    try {
+      const res = await api.resetDemoClock(currentUser.id);
+      setDemoClock(res);
+      setSweepBanner(`Demo date reset to ${formatDemoDate(res.demo_now)}.`);
+      onToast("neutral", "Demo clock reset");
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to reset demo clock";
+      setQueueError(msg);
+      onToast("danger", msg);
+    } finally {
+      setClockBusy(null);
     }
   };
 
@@ -852,131 +982,271 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
       )}
 
       {/* === TAB: ACTION QUEUE === */}
-      {tab === "queue" && (
-        <section className="space-y-4">
-          {queueError && (
-            <div className="flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[12.5px] font-medium text-[#991B1B]">
-              <div className="flex items-start gap-2">
-                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
-                <span>{queueError}</span>
-              </div>
-              <button
-                type="button"
-                onClick={() => setQueueError(null)}
-                className="shrink-0 text-[#991B1B] hover:opacity-75"
-                aria-label="Dismiss error banner"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-          {queue.length === 0 ? (
-            <div className="rw-card text-[13px] text-[#78716C]">
-              Action Queue is empty. Run an AI Review or Bundled Digest from Overview to queue a draft for human approval.
-            </div>
-          ) : (
-            queue.map((item) => (
-              <div key={item.id} className="rw-card space-y-4">
-                <div className="flex flex-wrap items-start justify-between gap-3">
-                  <div className="space-y-1">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <span className="text-[14px] font-semibold text-[#1C1917]">
-                        {item.subject}
-                      </span>
-                      {item.action_type === "negative_survey_hr_review" && (
-                        <span className="rw-badge">Confidential HR Review</span>
-                      )}
-                      <span
-                        className={
-                          item.priority === "critical"
-                            ? "rw-badge rw-badge-danger"
-                            : "rw-badge rw-badge-warning"
-                        }
-                      >
-                        {item.priority}
-                      </span>
-                      <span
-                        className={
-                          item.status === "approved"
-                            ? "rw-badge rw-badge-success"
-                            : item.status === "failed"
-                              ? "rw-badge rw-badge-danger"
-                              : item.status === "dismissed"
-                                ? "rw-badge"
-                                : "rw-badge rw-badge-accent"
-                        }
-                      >
-                        {item.status.replace("_", " ")}
-                      </span>
-                    </div>
-                    <p className="text-[12px] text-[#78716C] rw-tabular">
-                      To: {item.target_owner_name || item.target_owner_id} (
-                      {item.target_owner_email || "—"}) · Bundled:{" "}
-                      {item.bundled_employee_ids
-                        .map(
-                          (id) =>
-                            allUsers.find((u) => u.id === id)?.name ??
-                            overview?.joiners.find((j) => j.employee.id === id)?.employee.name ??
-                            id
-                        )
-                        .join(", ")}{" "}
-                      · {formatIST(item.created_at)}
-                    </p>
-                  </div>
+      {tab === "queue" && (() => {
+        const counts: Record<QueueFilter, number> = {
+          pending_approval: queue.filter((q) => q.status === "pending_approval").length,
+          failed: queue.filter((q) => q.status === "failed").length,
+          approved: queue.filter((q) => q.status === "approved").length,
+          dismissed: queue.filter((q) => q.status === "dismissed").length,
+        };
+        const visibleItems = queue.filter((q) => q.status === queueFilter);
+        const resolveName = (id: string) =>
+          allUsers.find((u) => u.id === id)?.name ??
+          overview?.joiners.find((j) => j.employee.id === id)?.employee.name ??
+          id;
 
-                  {(item.status === "pending_approval" || item.status === "failed") && (
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => handleApprove(item.id)}
-                        disabled={busyId === `app:${item.id}`}
-                        className="rw-btn-primary"
-                      >
-                        {item.status === "failed" ? (
-                          <RefreshCw className="h-3.5 w-3.5" />
-                        ) : (
-                          <Check className="h-3.5 w-3.5" />
-                        )}
-                        {busyId === `app:${item.id}`
-                          ? "Sending…"
-                          : item.status === "failed"
-                            ? "Retry Send"
-                            : "Approve & Send (Email MCP)"}
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => handleDismiss(item.id)}
-                        disabled={busyId === `dis:${item.id}`}
-                        className="rw-btn-ghost"
-                      >
-                        <X className="h-3.5 w-3.5" />
-                        Dismiss
-                      </button>
-                    </div>
-                  )}
+        return (
+          <section className="space-y-4">
+            {/* Minimal Demo Clock & Sweep Toolbar */}
+            <div className="flex flex-col gap-3 rounded-xl border border-[#E7E5E4] bg-[#FFFFFF] px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-[#E7E5E4] bg-[#FAFAF9] px-3 py-1 text-[12px] font-medium text-[#1C1917] rw-tabular">
+                  <Clock className="h-3.5 w-3.5 text-[#57534E]" />
+                  Demo Date: {demoClock ? formatDemoDate(demoClock.demo_now) : "—"}
+                </span>
+                {demoClock && demoClock.offset_days > 0 && (
+                  <span className="rw-badge rw-badge-accent rw-tabular">
+                    +{demoClock.offset_days}d
+                  </span>
+                )}
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleRunSweep}
+                  disabled={clockBusy !== null}
+                  className="rw-btn-ghost py-1.5 text-[12.5px]"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  {clockBusy === "sweep" ? "Sweeping…" : "Run Sweep"}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleAdvanceClock}
+                  disabled={clockBusy !== null}
+                  className="rw-btn-primary py-1.5 text-[12.5px]"
+                >
+                  {clockBusy === "advance" ? "Simulating…" : "Simulate +2 days"}
+                </button>
+                {demoClock && demoClock.offset_days > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleResetClock}
+                    disabled={clockBusy !== null}
+                    className="rw-btn-ghost py-1.5 text-[12.5px]"
+                  >
+                    Reset Date
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {sweepBanner && (
+              <div className="flex items-center justify-between gap-3 rounded-lg border border-[#E7E5E4] bg-[#FFFFFF] px-4 py-2.5 text-[12.5px] text-[#57534E]">
+                <span className="rw-tabular">{sweepBanner}</span>
+                <button
+                  type="button"
+                  onClick={() => setSweepBanner(null)}
+                  className="text-[#78716C] hover:text-[#1C1917]"
+                  aria-label="Dismiss sweep summary"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            )}
+
+            {queueError && (
+              <div className="flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[12.5px] font-medium text-[#991B1B]">
+                <div className="flex items-start gap-2">
+                  <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                  <span>{queueError}</span>
                 </div>
-
-                <pre className="whitespace-pre-wrap rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-4 font-mono text-[12px] text-[#57534E]">
-                  {item.draft_body}
-                </pre>
-
-                {item.status === "failed" && (item.error_message || item.outcome_note) && (
-                  <div className="flex items-start gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[12px] text-[#991B1B]">
-                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                    <span>
-                      Send failed: {item.error_message || item.outcome_note}
-                    </span>
-                  </div>
-                )}
-
-                {item.status !== "failed" && item.outcome_note && (
-                  <p className="text-[12px] text-[#78716C]">Outcome: {item.outcome_note}</p>
-                )}
+                <button
+                  type="button"
+                  onClick={() => setQueueError(null)}
+                  className="shrink-0 text-[#991B1B] hover:opacity-75"
+                  aria-label="Dismiss error banner"
+                >
+                  <X className="h-4 w-4" />
+                </button>
               </div>
-            ))
-          )}
-        </section>
-      )}
+            )}
+
+            {/* Status Filter Strip */}
+            <div className="flex flex-wrap items-center gap-2">
+              {QUEUE_FILTERS.map((f) => {
+                const active = queueFilter === f.key;
+                return (
+                  <button
+                    key={f.key}
+                    type="button"
+                    onClick={() => setQueueFilter(f.key)}
+                    className={
+                      active
+                        ? "inline-flex items-center gap-1.5 rounded-full border border-[#1C1917] bg-[#1C1917] px-3 py-1 text-[12px] font-medium text-white rw-tabular"
+                        : "inline-flex items-center gap-1.5 rounded-full border border-[#E7E5E4] bg-[#FFFFFF] px-3 py-1 text-[12px] font-medium text-[#57534E] hover:border-[#D6D3D1] rw-tabular"
+                    }
+                  >
+                    <span>{f.label}</span>
+                    <span
+                      className={
+                        active
+                          ? "rounded-full bg-white/20 px-1.5 text-[11px]"
+                          : "rounded-full bg-[#FAFAF9] px-1.5 text-[11px] text-[#78716C]"
+                      }
+                    >
+                      {counts[f.key]}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+
+            {visibleItems.length === 0 ? (
+              <div className="rw-card text-[13px] text-[#78716C]">
+                No {QUEUE_FILTERS.find((f) => f.key === queueFilter)?.label.toLowerCase()} items in Action Queue.
+                {queueFilter === "pending_approval" &&
+                  " Click Run Sweep above or trigger an AI Review from Overview to draft actions."}
+              </div>
+            ) : (
+              <div className="space-y-3">
+                {visibleItems.map((item) => {
+                  const isExpanded = expandedQueueIds.has(item.id);
+                  const typeLabel =
+                    (item.action_type && ACTION_TYPE_LABELS[item.action_type]) ||
+                    "AI Review";
+                  const bundledNames = item.bundled_employee_ids.map(resolveName);
+                  return (
+                    <div key={item.id} className="rw-card !p-0 overflow-hidden">
+                      {/* Compact Collapsed Row */}
+                      <div className="flex flex-col gap-3 px-5 py-4 lg:flex-row lg:items-center lg:justify-between">
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-[13.5px] font-semibold text-[#1C1917] break-words">
+                              {item.subject}
+                            </span>
+                            <span className="rw-badge">{typeLabel}</span>
+                            <span
+                              className={
+                                item.priority === "critical"
+                                  ? "rw-badge rw-badge-danger"
+                                  : item.priority === "high"
+                                    ? "rw-badge rw-badge-warning"
+                                    : "rw-badge"
+                              }
+                            >
+                              {item.priority}
+                            </span>
+                            <span
+                              className={
+                                item.status === "approved"
+                                  ? "rw-badge rw-badge-success"
+                                  : item.status === "failed"
+                                    ? "rw-badge rw-badge-danger"
+                                    : item.status === "dismissed"
+                                      ? "rw-badge"
+                                      : "rw-badge rw-badge-accent"
+                              }
+                            >
+                              {item.status.replace("_", " ")}
+                            </span>
+                          </div>
+                          <p className="text-[12px] text-[#78716C] rw-tabular">
+                            To: {item.target_owner_name || item.target_owner_id} (
+                            {item.target_owner_email || "—"}) · {bundledNames.length} joiner
+                            {bundledNames.length !== 1 ? "s" : ""} · {formatIST(item.created_at)}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                          {(item.status === "pending_approval" || item.status === "failed") && (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => handleApprove(item.id)}
+                                disabled={busyId === `app:${item.id}`}
+                                className="rw-btn-primary py-1.5 text-[12px]"
+                              >
+                                {item.status === "failed" ? (
+                                  <RefreshCw className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Check className="h-3.5 w-3.5" />
+                                )}
+                                {busyId === `app:${item.id}`
+                                  ? "Sending…"
+                                  : item.status === "failed"
+                                    ? "Retry Send"
+                                    : "Approve & Send (Email MCP)"}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleDismiss(item.id)}
+                                disabled={busyId === `dis:${item.id}`}
+                                className="rw-btn-ghost py-1.5 text-[12px]"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                                Dismiss
+                              </button>
+                            </>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => toggleExpanded(item.id)}
+                            className="rw-btn-ghost px-2 py-1.5 text-[12px]"
+                            aria-expanded={isExpanded}
+                            aria-label={isExpanded ? "Collapse draft" : "Expand draft"}
+                          >
+                            {isExpanded ? (
+                              <ChevronUp className="h-4 w-4" />
+                            ) : (
+                              <ChevronDown className="h-4 w-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {/* Inline failed reason visible even when collapsed */}
+                      {!isExpanded &&
+                        item.status === "failed" &&
+                        (item.error_message || item.outcome_note) && (
+                          <div className="border-t border-[#FECACA] bg-[#FEF2F2] px-5 py-2 text-[12px] text-[#991B1B]">
+                            Send failed: {item.error_message || item.outcome_note}
+                          </div>
+                        )}
+
+                      {/* Expanded Draft Body & Metadata */}
+                      {isExpanded && (
+                        <div className="space-y-3 border-t border-[#E7E5E4] bg-[#FAFAF9]/60 px-5 py-4">
+                          <div className="text-[12px] text-[#57534E]">
+                            <span className="font-medium text-[#1C1917]">Bundled joiner(s): </span>
+                            {bundledNames.join(", ") || "—"}
+                          </div>
+                          <pre className="whitespace-pre-wrap rounded-lg border border-[#E7E5E4] bg-[#FFFFFF] p-4 font-mono text-[12px] text-[#57534E]">
+                            {item.draft_body}
+                          </pre>
+                          {item.status === "failed" && (item.error_message || item.outcome_note) && (
+                            <div className="flex items-start gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[12px] text-[#991B1B]">
+                              <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                              <span>
+                                Send failed: {item.error_message || item.outcome_note}
+                              </span>
+                            </div>
+                          )}
+                          {item.status !== "failed" && item.outcome_note && (
+                            <p className="text-[12px] text-[#78716C]">
+                              Outcome: {item.outcome_note}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+        );
+      })()}
 
       {/* === TAB: AUDIT & GOVERNANCE === */}
       {tab === "audit" && (

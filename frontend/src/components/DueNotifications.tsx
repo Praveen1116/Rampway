@@ -53,6 +53,11 @@ export function DueNotifications({
     };
   }, [open]);
 
+  // Close popover when switching demo users
+  useEffect(() => {
+    setOpen(false);
+  }, [currentUser?.id]);
+
   // Fetch strictly read-only deterministic data (zero LLM/AI calls)
   useEffect(() => {
     if (!currentUser) {
@@ -63,7 +68,6 @@ export function DueNotifications({
     }
 
     let cancelled = false;
-    setOpen(false);
 
     (async () => {
       try {
@@ -113,8 +117,10 @@ export function DueNotifications({
 
   if (!currentUser) return null;
 
-  const count = items.length;
   const taskOnlyCount = items.filter((i) => i.kind === "task").length;
+  // For HR, count exact pending_approval Action Queue rows + overdue self-owned HR tasks
+  const count =
+    currentUser.role_type === "hr" ? pendingApprovals + taskOnlyCount : items.length;
 
   const summaryText = (() => {
     if (currentUser.role_type === "joiner" && hasComplianceLock) {

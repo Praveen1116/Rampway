@@ -7,7 +7,9 @@ from typing import Optional
 from fastapi import APIRouter, Depends, Header, HTTPException, status
 from sqlalchemy.orm import Session
 
+from datetime import date
 from backend.db import get_db
+from backend.demo_clock import get_demo_today
 from backend.models import (
     ActivityEvent,
     AuditLog,
@@ -192,7 +194,7 @@ def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> Das
             )
         serialized_surveys.append(out)
 
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys)
+    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=get_demo_today(db))
     if viewer_role == "manager":
         metrics = metrics.model_copy(
             update={"risk_signals": _redact_risk_signals_for_manager(metrics.risk_signals)}
@@ -203,12 +205,13 @@ def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> Das
         for e in events
     ]
 
+    today = get_demo_today(db)
     return DashboardOut(
         employee=EmployeeOut.model_validate(emp),
         manager=EmployeeOut.model_validate(manager) if manager else None,
         welcome_line=welcome_line(emp.entity),
         metrics=metrics,
-        tasks=build_task_items(emp_tasks, templates_by_key),
+        tasks=build_task_items(emp_tasks, templates_by_key, today=today),
         surveys=serialized_surveys,
         recent_events=serialized_events,
     )
@@ -220,12 +223,13 @@ def _build_summary(
     surveys: list[Survey],
     templates_by_key: dict[str, TaskTemplate],
     mgr_names: dict[str, str],
+    today: date | None = None,
 ) -> EmployeeSummaryOut:
     return EmployeeSummaryOut(
         employee=EmployeeOut.model_validate(emp),
         manager_name=mgr_names.get(emp.manager_id) if emp.manager_id else None,
         welcome_line=welcome_line(emp.entity),
-        metrics=compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys),
+        metrics=compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today),
     )
 
 
@@ -266,8 +270,9 @@ def list_employees(
         for s in db.query(Survey).filter(Survey.employee_id.in_(emp_ids)).all():
             surveys_by_emp[s.employee_id].append(s)
 
+    today = get_demo_today(db)
     return [
-        _build_summary(e, tasks_by_emp[e.id], surveys_by_emp[e.id], templates_by_key, mgr_names)
+        _build_summary(e, tasks_by_emp[e.id], surveys_by_emp[e.id], templates_by_key, mgr_names, today=today)
         for e in employees
     ]
 
@@ -600,8 +605,9 @@ def get_hr_overview(
     for s in all_surveys:
         surveys_by_emp[s.employee_id].append(s)
 
+    today = get_demo_today(db)
     summaries = [
-        _build_summary(j, tasks_by_emp[j.id], surveys_by_emp[j.id], templates_by_key, mgr_names)
+        _build_summary(j, tasks_by_emp[j.id], surveys_by_emp[j.id], templates_by_key, mgr_names, today=today)
         for j in joiners
     ]
 
@@ -670,8 +676,8 @@ def get_hr_overview(
         locked_access_count=sum(1 for s in summaries if s.metrics.sensitive_access_status == "LOCKED"),
         phase_breakdown=phase_breakdown,
         department_averages=department_averages,
-        manager_load=compute_manager_load(managers, joiners, tasks_by_emp, templates_by_key),
-        process_debt=compute_process_debt(joiners, tasks_by_emp, templates_by_key),
+        manager_load=compute_manager_load(managers, joiners, tasks_by_emp, templates_by_key, today=today),
+        process_debt=compute_process_debt(joiners, tasks_by_emp, templates_by_key, today=today),
         critical_path_rollup=critical_path_rollup,
         survey_summary=survey_summary,
         joiners=summaries,
@@ -725,8 +731,8 @@ def export_my_data(
     return DSARExportOut(
         exported_at=datetime.now(timezone.utc),
         employee=EmployeeOut.model_validate(emp),
-        metrics=compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys),
-        tasks=build_task_items(emp_tasks, templates_by_key),
+        metrics=compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=get_demo_today(db)),
+        tasks=build_task_items(emp_tasks, templates_by_key, today=get_demo_today(db)),
         surveys=[SurveyOut.model_validate(s) for s in surveys],
         activity_events=[ActivityEventOut.model_validate(e) for e in events],
     )

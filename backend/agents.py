@@ -20,6 +20,7 @@ from typing import Any
 from agent_framework import Executor, WorkflowBuilder, WorkflowContext, handler
 from sqlalchemy.orm import Session
 
+from backend.demo_clock import get_demo_today
 from backend.models import Employee, EmployeeTask, Survey, TaskTemplate
 from backend.llm import call_groq_structured
 from backend.rag import hybrid_search
@@ -591,13 +592,14 @@ def _build_review_payload(
         .all()
     )
 
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys)
-    task_items = build_task_items(emp_tasks, templates_by_key)
+    today = get_demo_today(db_session)
+    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
+    task_items = build_task_items(emp_tasks, templates_by_key, today=today)
     manager = db_session.get(Employee, emp.manager_id) if emp.manager_id else None
 
-    mgr_loads = compute_manager_load(leaders, joiners, tasks_by_emp, templates_by_key)
+    mgr_loads = compute_manager_load(leaders, joiners, tasks_by_emp, templates_by_key, today=today)
     mgr_load = next((m.model_dump() for m in mgr_loads if manager and m.manager_id == manager.id), None)
-    process_debt = [d.model_dump() for d in compute_process_debt(joiners, tasks_by_emp, templates_by_key)]
+    process_debt = [d.model_dump() for d in compute_process_debt(joiners, tasks_by_emp, templates_by_key, today=today)]
 
     other_reports = [
         j.name for j in joiners if manager and j.manager_id == manager.id and j.id != emp.id
@@ -702,7 +704,7 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
         .all()
     )
     templates_by_key = {t.task_key: t for t in db_session.query(TaskTemplate).all()}
-    today = date.today()
+    today = get_demo_today(db_session)
 
     bundled_items: list[dict[str, Any]] = []
     priority_rank = {"normal": 0, "high": 1, "critical": 2}

@@ -6,6 +6,8 @@ import type {
   CopilotResponse,
   DSARExport,
   Dashboard,
+  DemoClock,
+  DemoClockAdvanceResponse,
   Employee,
   EmployeeSummary,
   HROverview,
@@ -16,6 +18,7 @@ import type {
   PolicyUploadResult,
   Survey,
   SurveyType,
+  SweepSummary,
   TaskStatus,
   TaskTemplateCreateInput,
 } from "./types";
@@ -179,6 +182,28 @@ export const api = {
   getMCPStatus: () => apiFetch<MCPConnector[]>("/api/mcp/status"),
 
   getMCPTools: () => apiFetch<MCPToolsResponse>("/api/mcp/tools"),
+
+  getDemoClock: (userId: string) =>
+    apiFetch<DemoClock>("/api/hr/demo-clock", { userId }),
+
+  advanceDemoClock: (userId: string, days = 2) =>
+    apiFetch<DemoClockAdvanceResponse>("/api/hr/demo-clock/advance", {
+      method: "POST",
+      userId,
+      body: JSON.stringify({ days }),
+    }),
+
+  resetDemoClock: (userId: string) =>
+    apiFetch<DemoClock>("/api/hr/demo-clock/reset", {
+      method: "POST",
+      userId,
+    }),
+
+  runOverdueSweep: (userId: string) =>
+    apiFetch<SweepSummary>("/api/hr/sweep", {
+      method: "POST",
+      userId,
+    }),
 
   getPolicies: (userId: string) =>
     apiFetch<PolicyDoc[]>("/api/hr/policies", { userId }),

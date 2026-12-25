@@ -272,7 +272,8 @@ export function CopilotDrawer({
                 )}
 
                 <p className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[13px] leading-relaxed text-[#57534E]">
-                  {response.answer}
+                  {(response.answer || "").trim() ||
+                    "No response text was generated for this request. Please try again or rephrase your question."}
                 </p>
 
                 <div className="flex min-w-0 flex-wrap items-center gap-1.5 border-t border-[#E7E5E4] pt-3">

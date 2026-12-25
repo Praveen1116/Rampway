@@ -18,6 +18,12 @@ from backend.agents import (
     run_employee_review,
 )
 from backend.db import get_db
+from backend.demo_clock import (
+    get_demo_now,
+    get_demo_offset_days,
+    get_demo_today,
+    set_demo_offset_days,
+)
 from backend.llm import call_groq_text
 from backend.mcp_clients import (
     get_mcp_registry_status,
@@ -351,12 +357,16 @@ def _upsert_pending_action(
     subject: str,
     draft_body: str,
     employee_id: str | None = None,
+    created_at_override: datetime | None = None,
+    preserve_created_at: bool = False,
 ) -> tuple[ActionQueueItem, bool]:
     """Update an existing pending_approval draft matching the logical key instead of duplicating.
 
     Logical keys:
-      - Single-employee (ai_review, joiner_nudge): (employee_id, action_type, recipient_email)
-      - Bundled digest (manager_digest):           (action_type, recipient_email)
+      - Single-employee (ai_review, joiner_nudge, negative_survey_hr_review):
+          (employee_id, action_type, recipient_email)
+      - Bundle-level (manager_digest, overdue_reminder_bundle, overdue_escalation_hr):
+          (action_type, recipient_email)
     """
     emp_map = {e.id: e for e in db.query(Employee).all()}
     norm_recipient = (recipient_email or "").strip().lower()
@@ -382,7 +392,7 @@ def _upsert_pending_action(
         if not same_recipient:
             continue
 
-        if action_type == "manager_digest":
+        if action_type in ("manager_digest", "overdue_reminder_bundle", "overdue_escalation_hr"):
             existing = row
             break
 
@@ -402,7 +412,8 @@ def _upsert_pending_action(
         existing.bundled_employee_ids_json = bundled_json
         existing.subject = subject
         existing.draft_body = draft_body
-        existing.created_at = utcnow()
+        if not preserve_created_at:
+            existing.created_at = created_at_override or utcnow()
         existing.outcome_note = None
         db.flush()
         return existing, True
@@ -416,6 +427,7 @@ def _upsert_pending_action(
         subject=subject,
         draft_body=draft_body,
         status="pending_approval",
+        created_at=created_at_override or utcnow(),
     )
     db.add(action)
     db.flush()
@@ -540,9 +552,10 @@ def nudge_joiner(
             detail="Target employee is not a joiner",
         )
 
+    today = get_demo_today(db)
     templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
     emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
-    items = build_task_items(emp_tasks, templates_by_key)
+    items = build_task_items(emp_tasks, templates_by_key, today=today)
 
     pending = [
         t for t in items
@@ -558,7 +571,7 @@ def nudge_joiner(
     pending.sort(key=lambda t: (0 if t.overdue_days > 0 else 1, -t.overdue_days, t.due_date))
 
     surveys = db.query(Survey).filter_by(employee_id=emp.id).all()
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys)
+    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
     compliance_overdue = any(t.is_compliance and t.overdue_days > 0 for t in pending)
     max_overdue_days = max((t.overdue_days for t in items if t.status != "completed"), default=0)
     priority = compute_deterministic_priority(
@@ -778,8 +791,9 @@ def copilot_qa(
         templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
         emp_tasks = db.query(EmployeeTask).filter_by(employee_id=context_emp.id).all()
         surveys = db.query(Survey).filter_by(employee_id=context_emp.id).all()
-        metrics = compute_employee_metrics(context_emp, emp_tasks, templates_by_key, surveys)
-        items = build_task_items(emp_tasks, templates_by_key)
+        today = get_demo_today(db)
+        metrics = compute_employee_metrics(context_emp, emp_tasks, templates_by_key, surveys, today=today)
+        items = build_task_items(emp_tasks, templates_by_key, today=today)
         pending = [t.title for t in items if t.status != "completed"][:4]
         role_context += (
             f"\nContext employee: {context_emp.name} ({context_emp.designation}, {context_emp.entity}). "
@@ -790,11 +804,21 @@ def copilot_qa(
 
     def _fallback_answer(_prompt: str) -> str:
         top = hits[0] if hits else None
+        q_lower = question.lower()
+        if "action plan" in q_lower or "pending hr" in q_lower or "approvals" in q_lower:
+            base = (
+                "1) Review critical items first in HR View → Action Queue (start with any compliance locks or confidential escalations).\n"
+                "2) Approve & Send bundled reminders once verified, or Dismiss stale drafts.\n"
+                "3) Follow up on remaining overdue HR-owned tasks from HR View → Overview."
+            )
+            if top:
+                return f"{base}\n\nPolicy reference ({top['source_file']} p.{top['page']}): {_word_safe_trim(top['text'], 220)}"
+            return base
         if top:
             return (
                 f"Based on {top['source_file']} (p.{top['page']}): {_word_safe_trim(top['text'], 360)}"
             )
-        return "I couldn't find a matching policy section. Please check with HR or IT Support."
+        return "I couldn't find a matching policy section. Please check HR View → Overview or IT Support."
 
     llm_res = call_groq_text(
         system_prompt=(
@@ -816,12 +840,16 @@ def copilot_qa(
         fallback_fn=_fallback_answer,
     )
 
-    clean_answer = str(llm_res["data"]).replace("**", "").strip()
+    clean_answer = str(llm_res["data"] or "").replace("**", "").strip()
+    out_mode = llm_res["mode"]
+    if not clean_answer:
+        clean_answer = _fallback_answer(question)
+        out_mode = "offline_fallback"
 
     return {
         "answer": clean_answer,
         "citations": citations,
-        "mode": llm_res["mode"],
+        "mode": out_mode,
         "pii_masked": llm_res["pii_masked"],
         "masked_prompt_preview": llm_res["masked_prompt"][:2000],
         "safety_escalated": False,
@@ -1033,8 +1061,9 @@ def sync_living_brief_to_notion(
         .all()
     )
 
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys)
-    items = build_task_items(emp_tasks, templates_by_key)
+    today = get_demo_today(db)
+    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
+    items = build_task_items(emp_tasks, templates_by_key, today=today)
 
     completed_titles = [t.title for t in items if t.status == "completed"][-5:]
     pending_titles = [
@@ -1220,4 +1249,385 @@ async def hr_upload_policy(
     db.commit()
 
     return {**result, "action": action_name}
+
+
+# ---------------------------------------------------------------------------
+# Demo Clock & Root-Cause Overdue Sweep (HR-only)
+# ---------------------------------------------------------------------------
+
+
+class DemoClockAdvanceRequest(BaseModel):
+    days: int = Field(default=2, ge=1, le=90)
+
+
+def run_overdue_sweep(db: Session, actor: Employee) -> dict[str, Any]:
+    """Run root-cause-only overdue sweep + time-based escalation to HR.
+
+    Qualification rules (ALL must hold):
+      1. task.status != "completed"
+      2. Strictly overdue: >= 1 day for compliance tasks, >= 2 days for normal tasks
+      3. Root-cause / unblocked: no prerequisite, or prerequisite already completed
+
+    Groups qualifying tasks into at most 1 pending_approval `overdue_reminder_bundle`
+    draft per recipient_email (deduped in place, never duplicating).
+    If a prior reminder bundle remained unresolved for >= 2 days relative to demo_now,
+    creates/updates 1 critical `overdue_escalation_hr` draft addressed to HR.
+    """
+    demo_now = get_demo_now(db)
+    demo_today = demo_now.date()
+    offset_days = get_demo_offset_days(db)
+
+    all_employees = db.query(Employee).all()
+    emp_map = {e.id: e for e in all_employees}
+    joiners = [e for e in all_employees if e.role_type == "joiner"]
+    hr_lead = (
+        db.get(Employee, "hr_ananya")
+        or next((e for e in sorted(all_employees, key=lambda x: x.id) if e.role_type == "hr"), None)
+    )
+    templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
+
+    tasks_by_emp: dict[str, list[EmployeeTask]] = {}
+    for t in db.query(EmployeeTask).all():
+        tasks_by_emp.setdefault(t.employee_id, []).append(t)
+
+    qualifying: list[dict[str, Any]] = []
+    by_recipient: dict[str, dict[str, Any]] = {}
+
+    for emp in joiners:
+        emp_tasks = tasks_by_emp.get(emp.id, [])
+        status_by_key = {t.task_key: t.status for t in emp_tasks}
+        manager = emp_map.get(emp.manager_id) if emp.manager_id else None
+
+        for t in emp_tasks:
+            if t.status == "completed":
+                continue
+            tpl = templates_by_key.get(t.task_key)
+            if tpl is None:
+                continue
+
+            days_overdue = (demo_today - t.due_date).days
+            threshold = 1 if tpl.is_compliance else 2
+            if days_overdue < threshold:
+                continue
+
+            # Root-cause / unblocked only: prerequisite must be absent or completed
+            if tpl.depends_on_key and status_by_key.get(tpl.depends_on_key) != "completed":
+                continue
+
+            # Resolve acting recipient owner
+            if tpl.owner_type == "joiner":
+                owner = emp
+            elif tpl.owner_type == "manager":
+                owner = manager or hr_lead or emp
+            else:
+                # hr or it (routed to HR lead for action)
+                owner = hr_lead or manager or emp
+
+            rec_email = owner.email.strip().lower()
+            entry = {
+                "employee_id": emp.id,
+                "employee_name": emp.name,
+                "task_key": t.task_key,
+                "title": tpl.title,
+                "owner_type": tpl.owner_type,
+                "is_compliance": bool(tpl.is_compliance),
+                "due_date": t.due_date.isoformat(),
+                "days_overdue": days_overdue,
+            }
+            qualifying.append(entry)
+
+            bucket = by_recipient.setdefault(
+                rec_email,
+                {
+                    "owner": owner,
+                    "tasks": [],
+                },
+            )
+            bucket["tasks"].append(entry)
+
+    bundles_created = 0
+    bundles_updated = 0
+    bundle_rows_by_email: dict[str, ActionQueueItem] = {}
+
+    for rec_email, bucket in sorted(by_recipient.items()):
+        owner: Employee = bucket["owner"]
+        owner_tasks: list[dict[str, Any]] = sorted(
+            bucket["tasks"],
+            key=lambda x: (0 if x["is_compliance"] else 1, -x["days_overdue"], x["employee_name"]),
+        )
+        bundled_emp_ids = sorted({x["employee_id"] for x in owner_tasks})
+        bundled_names = [emp_map[eid].name for eid in bundled_emp_ids if eid in emp_map]
+
+        any_compliance = any(x["is_compliance"] for x in owner_tasks)
+        max_overdue = max(x["days_overdue"] for x in owner_tasks)
+        priority = "critical" if (any_compliance or max_overdue >= 5) else "normal"
+
+        first_name = owner.name.split()[0] if owner.name else "Team"
+        task_count = len(owner_tasks)
+        subject = (
+            f"[{'CRITICAL' if priority == 'critical' else 'REMINDER'}] "
+            f"Overdue Onboarding Actions ({task_count} root-cause task{'s' if task_count != 1 else ''})"
+        )
+        lines = [
+            f"Hi {first_name},",
+            "",
+            (
+                f"You have {task_count} unblocked, overdue onboarding task{'s' if task_count != 1 else ''} "
+                f"requiring action as of {demo_today.strftime('%d %b %Y')}:"
+            ),
+            "",
+        ]
+        for item in owner_tasks:
+            tag = " [COMPLIANCE]" if item["is_compliance"] else ""
+            owner_lbl = item["owner_type"].upper() if item["owner_type"] in ("hr", "it") else item["owner_type"].capitalize()
+            lines.append(
+                f"- {item['title']}{tag} — {item['employee_name']} "
+                f"(owner: {owner_lbl}, overdue {item['days_overdue']}d, due {item['due_date']})"
+            )
+        lines.extend(
+            [
+                "",
+                "Blocked/downstream tasks and upcoming future-phase items are excluded so you can focus only on root-cause blockers.",
+                "",
+                "Affected joiner(s): " + ", ".join(bundled_names),
+                "",
+                "Thanks,",
+                "Rampway AI People Innovation",
+            ]
+        )
+
+        action, deduped = _upsert_pending_action(
+            db,
+            action_type="overdue_reminder_bundle",
+            target_owner_id=owner.id,
+            target_role=owner.role_type,
+            recipient_email=owner.email,
+            priority=priority,
+            bundled_employee_ids=bundled_emp_ids,
+            subject=subject,
+            draft_body="\n".join(lines),
+            created_at_override=demo_now,
+            preserve_created_at=True,
+        )
+        bundle_rows_by_email[rec_email] = action
+        if deduped:
+            bundles_updated += 1
+        else:
+            bundles_created += 1
+
+    # Time-based Escalation: check prior reminders unresolved for >= 2 days relative to demo_now
+    escalations_created = 0
+    escalations_updated = 0
+    prior_bundles = (
+        db.query(ActionQueueItem)
+        .filter(
+            ActionQueueItem.action_type == "overdue_reminder_bundle",
+            ActionQueueItem.status.in_(["pending_approval", "approved"]),
+        )
+        .order_by(ActionQueueItem.created_at.asc())
+        .all()
+    )
+
+    escalated_by_owner: dict[str, dict[str, Any]] = {}
+    for row in prior_bundles:
+        owner = emp_map.get(row.target_owner_id)
+        if owner is None:
+            continue
+        rec_email = owner.email.strip().lower()
+        active_bucket = by_recipient.get(rec_email)
+        if not active_bucket:
+            continue  # All root-cause tasks for this owner are now resolved
+
+        ref_dt = row.resolved_at or row.created_at
+        if ref_dt is None:
+            continue
+        days_unresolved = (demo_today - ref_dt.date()).days
+        if days_unresolved < 2:
+            continue
+
+        existing_esc = escalated_by_owner.get(rec_email)
+        if existing_esc is None or days_unresolved > existing_esc["days_unresolved"]:
+            escalated_by_owner[rec_email] = {
+                "owner": owner,
+                "days_unresolved": days_unresolved,
+                "tasks": active_bucket["tasks"],
+            }
+
+    if escalated_by_owner and hr_lead is not None:
+        all_esc_emp_ids = sorted(
+            {
+                t["employee_id"]
+                for info in escalated_by_owner.values()
+                for t in info["tasks"]
+            }
+        )
+        esc_owner_count = len(escalated_by_owner)
+        esc_task_keys = sorted(
+            {
+                t["task_key"]
+                for info in escalated_by_owner.values()
+                for t in info["tasks"]
+            }
+        )
+        hr_first = hr_lead.name.split()[0] if hr_lead.name else "HR"
+        esc_subject = (
+            f"[CRITICAL] Escalation: {esc_owner_count} Owner"
+            f"{'s' if esc_owner_count != 1 else ''} With Unresolved Overdue Blockers"
+        )
+        esc_lines = [
+            f"Hi {hr_first},",
+            "",
+            (
+                f"The following root-cause overdue reminder(s) remained unresolved for 2+ days "
+                f"as of {demo_today.strftime('%d %b %Y')}:"
+            ),
+            "",
+        ]
+        for info in sorted(escalated_by_owner.values(), key=lambda x: -x["days_unresolved"]):
+            o = info["owner"]
+            esc_lines.append(
+                f"• {o.name} ({o.email}) — unresolved {info['days_unresolved']}d after reminder:"
+            )
+            for t in info["tasks"]:
+                tag = " [COMPLIANCE]" if t["is_compliance"] else ""
+                esc_lines.append(
+                    f"    - {t['title']}{tag} ({t['employee_name']}, overdue {t['days_overdue']}d)"
+                )
+        esc_lines.extend(
+            [
+                "",
+                "Recommended next step: Follow up directly with the owner(s) listed above to clear these blockers.",
+                "",
+                "Thanks,",
+                "Rampway AI People Innovation",
+            ]
+        )
+
+        _, esc_deduped = _upsert_pending_action(
+            db,
+            action_type="overdue_escalation_hr",
+            target_owner_id=hr_lead.id,
+            target_role="hr",
+            recipient_email=hr_lead.email,
+            priority="critical",
+            bundled_employee_ids=all_esc_emp_ids,
+            subject=esc_subject,
+            draft_body="\n".join(esc_lines),
+            created_at_override=demo_now,
+            preserve_created_at=True,
+        )
+        if esc_deduped:
+            escalations_updated += 1
+        else:
+            escalations_created += 1
+
+        _append_audit(
+            db,
+            actor=actor,
+            action="overdue_escalated_to_hr",
+            target_type="action_queue",
+            target_id=hr_lead.id,
+            pii_masked=True,
+            details={
+                "demo_today": demo_today.isoformat(),
+                "offset_days": offset_days,
+                "escalated_owner_ids": sorted(info["owner"].id for info in escalated_by_owner.values()),
+                "task_keys": esc_task_keys,
+                "deduped": esc_deduped,
+            },
+        )
+
+    summary = {
+        "demo_now": demo_now.isoformat(),
+        "offset_days": offset_days,
+        "qualifying_tasks_count": len(qualifying),
+        "bundles_created": bundles_created,
+        "bundles_updated": bundles_updated,
+        "escalations_created": escalations_created,
+        "escalations_updated": escalations_updated,
+    }
+    _append_audit(
+        db,
+        actor=actor,
+        action="overdue_sweep_run",
+        target_type="system",
+        target_id="overdue_sweep",
+        pii_masked=True,
+        details=summary,
+    )
+    db.commit()
+    return summary
+
+
+@ai_router.get("/hr/demo-clock")
+def hr_get_demo_clock(
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    return {
+        "demo_now": get_demo_now(db).isoformat(),
+        "offset_days": get_demo_offset_days(db),
+    }
+
+
+@ai_router.post("/hr/demo-clock/advance")
+def hr_advance_demo_clock(
+    body: Optional[DemoClockAdvanceRequest] = Body(default=None),
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    days = body.days if body is not None else 2
+    current_offset = get_demo_offset_days(db)
+    new_offset = set_demo_offset_days(db, current_offset + days)
+    _append_audit(
+        db,
+        actor=user,
+        action="demo_clock_advanced",
+        target_type="system",
+        target_id="demo_clock",
+        pii_masked=True,
+        details={"added_days": days, "offset_days": new_offset},
+    )
+    db.commit()
+    sweep = run_overdue_sweep(db, user)
+    return {
+        "demo_now": sweep["demo_now"],
+        "offset_days": new_offset,
+        "sweep": sweep,
+    }
+
+
+@ai_router.post("/hr/demo-clock/reset")
+def hr_reset_demo_clock(
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    set_demo_offset_days(db, 0)
+    demo_now = get_demo_now(db).isoformat()
+    _append_audit(
+        db,
+        actor=user,
+        action="demo_clock_reset",
+        target_type="system",
+        target_id="demo_clock",
+        pii_masked=True,
+        details={"offset_days": 0},
+    )
+    db.commit()
+    return {
+        "demo_now": demo_now,
+        "offset_days": 0,
+    }
+
+
+@ai_router.post("/hr/sweep")
+def hr_run_overdue_sweep(
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    return run_overdue_sweep(db, user)
 

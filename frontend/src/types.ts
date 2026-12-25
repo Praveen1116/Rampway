@@ -330,3 +330,24 @@ export interface ToastMessage {
   text: string;
 }
 
+export interface DemoClock {
+  demo_now: string;
+  offset_days: number;
+}
+
+export interface SweepSummary {
+  demo_now: string;
+  offset_days: number;
+  qualifying_tasks_count: number;
+  bundles_created: number;
+  bundles_updated: number;
+  escalations_created: number;
+  escalations_updated: number;
+}
+
+export interface DemoClockAdvanceResponse {
+  demo_now: string;
+  offset_days: number;
+  sweep: SweepSummary;
+}
+
