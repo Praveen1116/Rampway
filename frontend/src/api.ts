@@ -6,10 +6,13 @@ import type {
   BundledDigest,
   ComplianceQuiz,
   CopilotResponse,
+  CreateJoinerResponse,
   DSARExport,
   Dashboard,
   DemoClock,
   DemoClockAdvanceResponse,
+  DraftRoleTask,
+  DraftRoleTasksResponse,
   Employee,
   EmployeeSummary,
   HRPoshQuizResponse,
@@ -234,6 +237,34 @@ export const api = {
       method: "POST",
       userId,
       body: JSON.stringify({ quiz_id: quizId, answers }),
+    }),
+
+  draftJoinerRoleTasks: (
+    payload: { role_title: string; department: string; entity: string },
+    userId: string
+  ) =>
+    apiFetch<DraftRoleTasksResponse>("/api/hr/joiners/draft-tasks", {
+      method: "POST",
+      userId,
+      body: JSON.stringify(payload),
+    }),
+
+  createJoiner: (
+    payload: {
+      name: string;
+      role_title: string;
+      department: string;
+      entity: string;
+      manager_id: string;
+      joining_date: string;
+      approved_tasks: DraftRoleTask[];
+    },
+    userId: string
+  ) =>
+    apiFetch<CreateJoinerResponse>("/api/hr/joiners", {
+      method: "POST",
+      userId,
+      body: JSON.stringify(payload),
     }),
 
   getPolicies: (userId: string) =>

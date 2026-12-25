@@ -2,7 +2,8 @@
 
 import json
 import re
-from datetime import datetime
+import uuid
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Any, Optional
 
@@ -2379,5 +2380,390 @@ def submit_posh_quiz(
         "failed_attempts": failed_attempts,
         "sensitive_access_status": metrics.sensitive_access_status,
         "feedback": feedback,
+    }
+
+
+# ---------------------------------------------------------------------------
+# HR-Only "Add New Joiner" Flow (22 Base LaUnChpad + AI-Drafted Role Tasks)
+# ---------------------------------------------------------------------------
+
+_JOINER_DRAFT_TASKS_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "tasks": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "title": {"type": "string"},
+                    "description": {"type": "string"},
+                    "owner": {"type": "string", "enum": ["joiner", "manager", "hr"]},
+                    "phase": {"type": "string", "enum": ["pre_joining", "day_1_30", "day_30_90"]},
+                    "pillar": {"type": "string", "enum": ["Understand", "Connect", "Build", "Contribute"]},
+                    "due_day_offset": {"type": "integer"},
+                    "is_first_win": {"type": "boolean"},
+                },
+                "required": [
+                    "title",
+                    "description",
+                    "owner",
+                    "phase",
+                    "pillar",
+                    "due_day_offset",
+                    "is_first_win",
+                ],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["tasks"],
+    "additionalProperties": False,
+}
+
+_PHASE_TO_DB = {
+    "pre_joining": "pre_joining",
+    "day_1_30": "onboarding",
+    "day_30_90": "post_onboarding",
+}
+
+_PHASE_TO_LABEL = {
+    "pre_joining": "Pre-Joining",
+    "day_1_30": "Day 1-30",
+    "day_30_90": "Day 30-90",
+}
+
+
+class DraftJoinerTasksRequest(BaseModel):
+    role_title: str = Field(..., min_length=2, max_length=120)
+    department: str = Field(..., min_length=2, max_length=80)
+    entity: str = Field(..., min_length=2, max_length=60)
+
+
+class ApprovedRoleTask(BaseModel):
+    title: str = Field(..., min_length=2, max_length=160)
+    description: str = Field(default="", max_length=400)
+    owner: str = "joiner"
+    phase: str = "day_1_30"
+    pillar: str = "Build"
+    due_day_offset: int = 14
+    is_first_win: bool = False
+
+
+class CreateJoinerRequest(BaseModel):
+    name: str = Field(..., min_length=2, max_length=120)
+    role_title: str = Field(..., min_length=2, max_length=120)
+    department: str = Field(..., min_length=2, max_length=80)
+    entity: str = Field(..., min_length=2, max_length=60)
+    manager_id: str = Field(..., min_length=2, max_length=64)
+    joining_date: str = Field(..., min_length=8, max_length=20)
+    approved_tasks: list[ApprovedRoleTask] = Field(default_factory=list)
+
+
+def _deterministic_role_tasks(role_title: str, department: str, entity: str) -> list[dict[str, Any]]:
+    """Arbitrary-role fallback bank so any free-text role drafts cleanly even offline."""
+    return [
+        {
+            "title": f"{entity} {department} Workflows & Tools Walkthrough",
+            "description": f"Review core systems, KPIs, and day-to-day playbooks used by {role_title} at {entity}.",
+            "owner": "manager",
+            "phase": "day_1_30",
+            "pillar": "Understand",
+            "due_day_offset": 7,
+            "is_first_win": False,
+        },
+        {
+            "title": f"{role_title} Stakeholder & Shadowing Sessions",
+            "description": f"Complete 2 shadowing sessions with peers across {department} to align on handoffs and expectations.",
+            "owner": "joiner",
+            "phase": "day_1_30",
+            "pillar": "Connect",
+            "due_day_offset": 14,
+            "is_first_win": False,
+        },
+        {
+            "title": f"First Real Win: {role_title} Deliverable",
+            "description": f"Ship or close one scoped real deliverable for {entity} ({department}) reviewed by your hiring manager.",
+            "owner": "joiner",
+            "phase": "day_1_30",
+            "pillar": "Contribute",
+            "due_day_offset": 25,
+            "is_first_win": True,
+        },
+    ]
+
+
+def _normalize_draft_tasks(raw: Any, role_title: str, department: str, entity: str) -> list[dict[str, Any]]:
+    if not isinstance(raw, list) or not raw:
+        return _deterministic_role_tasks(role_title, department, entity)
+
+    valid_owners = {"joiner", "manager", "hr"}
+    valid_phases = {"pre_joining", "day_1_30", "day_30_90"}
+    valid_pillars = {"understand": "Understand", "connect": "Connect", "build": "Build", "contribute": "Contribute"}
+
+    normalized: list[dict[str, Any]] = []
+    first_win_assigned = False
+    for item in raw[:3]:
+        if not isinstance(item, dict):
+            continue
+        title = str(item.get("title") or "").strip()[:160]
+        if not title:
+            continue
+        desc = str(item.get("description") or "").strip()[:400] or f"Role-specific onboarding milestone for {role_title}."
+        owner = str(item.get("owner") or "joiner").strip().lower()
+        if owner not in valid_owners:
+            owner = "joiner"
+        phase = str(item.get("phase") or "day_1_30").strip().lower()
+        if phase not in valid_phases:
+            phase = "day_1_30"
+        pillar = valid_pillars.get(str(item.get("pillar") or "build").strip().lower(), "Build")
+        try:
+            offset = max(-14, min(90, int(item.get("due_day_offset", 14))))
+        except (TypeError, ValueError):
+            offset = 14
+        is_fw = bool(item.get("is_first_win")) and not first_win_assigned
+        if is_fw:
+            first_win_assigned = True
+        normalized.append(
+            {
+                "title": title,
+                "description": desc,
+                "owner": owner,
+                "phase": phase,
+                "pillar": pillar,
+                "due_day_offset": offset,
+                "is_first_win": is_fw,
+            }
+        )
+
+    if len(normalized) < 3:
+        fallback = _deterministic_role_tasks(role_title, department, entity)
+        for fb in fallback:
+            if len(normalized) >= 3:
+                break
+            if fb["is_first_win"] and first_win_assigned:
+                fb = {**fb, "is_first_win": False}
+            elif fb["is_first_win"]:
+                first_win_assigned = True
+            normalized.append(fb)
+
+    return normalized[:3]
+
+
+@ai_router.post("/hr/joiners/draft-tasks")
+def hr_draft_joiner_tasks(
+    payload: DraftJoinerTasksRequest,
+    user: Employee = Depends(get_current_user),
+) -> dict[str, Any]:
+    _require_hr(user)
+    role_title = payload.role_title.strip()
+    department = payload.department.strip()
+    entity = payload.entity.strip()
+
+    llm_res = call_groq_structured(
+        system_prompt=(
+            "You are Rampway's onboarding architect for AceVector. Draft EXACTLY 3 concise, practical, "
+            "role-specific onboarding tasks for a brand-new joiner (do NOT duplicate standard HR/POSH/laptop setup tasks). "
+            "Mark AT MOST 1 task with is_first_win=true (a concrete early deliverable). "
+            "Use plain text only and valid enum values."
+        ),
+        user_prompt=(
+            f"Role Title: {role_title}\n"
+            f"Department: {department}\n"
+            f"Entity: {entity}\n"
+            "Return 3 role-specific onboarding tasks with due_day_offset relative to joining_date."
+        ),
+        json_schema=_JOINER_DRAFT_TASKS_SCHEMA,
+        schema_name="joiner_role_tasks",
+        model_tier="fast",
+        fallback_fn=lambda _p: {"tasks": _deterministic_role_tasks(role_title, department, entity)},
+    )
+
+    raw_tasks = (llm_res["data"] or {}).get("tasks") if isinstance(llm_res["data"], dict) else None
+    draft_tasks = _normalize_draft_tasks(raw_tasks, role_title, department, entity)
+    return {
+        "provider": llm_res["mode"],
+        "draft_tasks": draft_tasks,
+    }
+
+
+@ai_router.post("/hr/joiners", status_code=status.HTTP_201_CREATED)
+def hr_create_joiner(
+    payload: CreateJoinerRequest,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+
+    name = payload.name.strip()
+    role_title = payload.role_title.strip()
+    department = payload.department.strip()
+    entity = payload.entity.strip()
+    if not (name and role_title and department and entity):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="name, role_title, department, and entity are required.",
+        )
+
+    manager = db.get(Employee, payload.manager_id)
+    if manager is None or manager.role_type not in ("manager", "hr"):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Selected hiring manager not found.",
+        )
+
+    try:
+        join_date = date.fromisoformat(payload.joining_date.strip())
+    except ValueError:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="joining_date must be a valid YYYY-MM-DD date.",
+        )
+
+    slug = re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")[:24] or "joiner"
+    short = uuid.uuid4().hex[:6]
+    emp_id = f"emp_{slug}_{short}"
+    email = f"{slug.replace('_', '.')}.{short}-demo@acevector.example"
+
+    # Strictly create as role_type="joiner" (no privilege escalation even if role_title is "Manager")
+    emp = Employee(
+        id=emp_id,
+        name=name,
+        email=email,
+        department=department,
+        designation=role_title,
+        entity=entity,
+        role_type="joiner",
+        manager_id=manager.id,
+        buddy_name=None,
+        join_date=join_date,
+        current_phase="onboarding",
+    )
+    db.add(emp)
+    db.flush()
+
+    # 1. Attach all 22 base LaUnChpad tasks (target_role == "all" and not is_first_win)
+    base_templates = (
+        db.query(TaskTemplate)
+        .filter_by(target_role="all", is_first_win=False)
+        .order_by(TaskTemplate.id.asc())
+        .all()
+    )
+    for tpl in base_templates:
+        if tpl.owner_type == "joiner":
+            owner_id = emp.id
+        elif tpl.owner_type == "manager":
+            owner_id = manager.id
+        else:
+            owner_id = user.id
+        db.add(
+            EmployeeTask(
+                employee_id=emp.id,
+                task_key=tpl.task_key,
+                status="not_started",
+                due_date=join_date + timedelta(days=tpl.sla_days),
+                owner_id=owner_id,
+            )
+        )
+
+    # 2. Attach HR-approved custom role tasks (scoped to this employee via target_role=employee:{emp_id})
+    valid_owners = {"joiner", "manager", "hr"}
+    valid_pillars = {"understand", "connect", "build", "contribute"}
+    first_win_used = False
+    custom_count = 0
+
+    for idx, ct in enumerate(payload.approved_tasks, start=1):
+        title = ct.title.strip()
+        if not title:
+            continue
+        owner_type = ct.owner.strip().lower()
+        if owner_type not in valid_owners:
+            owner_type = "joiner"
+        phase_key = ct.phase.strip().lower()
+        db_phase = _PHASE_TO_DB.get(phase_key, "onboarding")
+        timeline_label = _PHASE_TO_LABEL.get(phase_key, f"Day {max(1, ct.due_day_offset)}")
+        pillar = ct.pillar.strip().lower()
+        if pillar not in valid_pillars:
+            pillar = "build"
+        due_offset = max(-14, min(90, int(ct.due_day_offset)))
+        is_fw = bool(ct.is_first_win) and not first_win_used
+        if is_fw:
+            first_win_used = True
+
+        t_slug = re.sub(r"[^a-z0-9]+", "_", title.lower()).strip("_")[:20] or f"task{idx}"
+        task_key = f"custom_{short}_{idx}_{t_slug}"
+        tpl = TaskTemplate(
+            task_key=task_key,
+            title=title[:160],
+            description=(ct.description or "").strip()[:400] or f"Role-specific onboarding task for {role_title}.",
+            phase=db_phase,
+            timeline_label=timeline_label,
+            pillar=pillar,
+            owner_type=owner_type,
+            depends_on_key=None,
+            is_compliance=False,
+            target_role=f"employee:{emp.id}",
+            is_first_win=is_fw,
+            sla_days=max(1, due_offset) if due_offset > 0 else 1,
+        )
+        db.add(tpl)
+        db.flush()
+
+        owner_id = emp.id if owner_type == "joiner" else (manager.id if owner_type == "manager" else user.id)
+        db.add(
+            EmployeeTask(
+                employee_id=emp.id,
+                task_key=task_key,
+                status="not_started",
+                due_date=join_date + timedelta(days=due_offset),
+                owner_id=owner_id,
+            )
+        )
+        custom_count += 1
+
+    db.add(
+        ActivityEvent(
+            employee_id=emp.id,
+            event_type="joiner_onboarded",
+            title=f"{emp.name} onboarded as {emp.designation} ({emp.entity}) with {len(base_templates)} base + {custom_count} role tasks",
+            actor_id=user.id,
+            importance="medium",
+            metadata_json=json.dumps({"role_title": role_title, "entity": entity, "custom_tasks": custom_count}),
+        )
+    )
+    _append_audit(
+        db,
+        actor=user,
+        action="joiner_created",
+        target_type="employee",
+        target_id=emp.id,
+        pii_masked=True,
+        details={
+            "employee_id": emp.id,
+            "role_title": role_title,
+            "department": department,
+            "entity": entity,
+            "manager_id": manager.id,
+            "base_tasks": len(base_templates),
+            "custom_tasks_count": custom_count,
+        },
+    )
+    db.commit()
+
+    return {
+        "employee": {
+            "id": emp.id,
+            "name": emp.name,
+            "email": emp.email,
+            "department": emp.department,
+            "designation": emp.designation,
+            "entity": emp.entity,
+            "role_type": emp.role_type,
+            "manager_id": emp.manager_id,
+            "join_date": emp.join_date.isoformat(),
+            "sensitive_access_status": "LOCKED",
+        },
+        "base_tasks": len(base_templates),
+        "custom_tasks": custom_count,
+        "total_tasks": len(base_templates) + custom_count,
     }
 

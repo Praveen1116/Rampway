@@ -65,6 +65,15 @@ export function App() {
     }, 4000);
   }, []);
 
+  const reloadDemoUsers = useCallback(async () => {
+    try {
+      const users = await api.getDemoUsers();
+      setDemoUsers(users);
+    } catch {
+      // Keep existing list on transient error
+    }
+  }, []);
+
   useEffect(() => {
     let active = true;
     (async () => {
@@ -160,6 +169,7 @@ export function App() {
                 currentUser={currentUser}
                 onToast={addToast}
                 onDataChanged={bumpRefresh}
+                onUsersChanged={reloadDemoUsers}
                 tabRequest={hrTabRequest}
               />
             )}

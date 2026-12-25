@@ -36,6 +36,7 @@ import type {
   AuditLog,
   BundledDigest,
   DemoClock,
+  DraftRoleTask,
   Employee,
   HRPoshQuizResponse,
   HROverview,
@@ -55,6 +56,7 @@ interface HRViewProps {
   currentUser: Employee;
   onToast: (kind: ToastMessage["kind"], text: string) => void;
   onDataChanged: () => void;
+  onUsersChanged?: () => void;
   tabRequest?: { tab: "queue"; seq: number } | null;
 }
 
@@ -215,7 +217,7 @@ const ROLE_PRESETS: Record<string, RolePreset> = {
   },
 };
 
-export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRViewProps) {
+export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, tabRequest }: HRViewProps) {
   const [tab, setTab] = useState<HRTab>("overview");
   const [overview, setOverview] = useState<HROverview | null>(null);
   const [queue, setQueue] = useState<ActionQueueItem[]>([]);
@@ -240,6 +242,20 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const [quizBusy, setQuizBusy] = useState<"generate" | "approve" | null>(null);
   const [quizFeedback, setQuizFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [quizExpanded, setQuizExpanded] = useState(false);
+
+  // Add New Joiner modal state
+  const [addJoinerOpen, setAddJoinerOpen] = useState(false);
+  const [addJoinerStep, setAddJoinerStep] = useState<1 | 2>(1);
+  const [njName, setNjName] = useState("");
+  const [njRole, setNjRole] = useState("");
+  const [njDept, setNjDept] = useState("");
+  const [njEntity, setNjEntity] = useState("Snapdeal");
+  const [njManagerId, setNjManagerId] = useState("");
+  const [njJoinDate, setNjJoinDate] = useState("");
+  const [njProvider, setNjProvider] = useState<string | null>(null);
+  const [njDraftTasks, setNjDraftTasks] = useState<Array<DraftRoleTask & { included: boolean }>>([]);
+  const [njBusy, setNjBusy] = useState<"draft" | "create" | null>(null);
+  const [njError, setNjError] = useState<string | null>(null);
 
   const [activeReview, setActiveReview] = useState<AIReview | null>(null);
   const [activeDigest, setActiveDigest] = useState<BundledDigest | null>(null);
@@ -610,6 +626,88 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
     );
   };
 
+  const openAddJoinerModal = () => {
+    const leaders = allUsers.filter((u) => u.role_type === "manager" || u.role_type === "hr");
+    const defaultDate = demoClock?.demo_now
+      ? demoClock.demo_now.slice(0, 10)
+      : new Date().toISOString().slice(0, 10);
+    setAddJoinerStep(1);
+    setNjName("");
+    setNjRole("");
+    setNjDept("");
+    setNjEntity("Snapdeal");
+    setNjManagerId(leaders[0]?.id ?? "");
+    setNjJoinDate(defaultDate);
+    setNjProvider(null);
+    setNjDraftTasks([]);
+    setNjError(null);
+    setAddJoinerOpen(true);
+  };
+
+  const handleDraftJoinerTasks = async () => {
+    if (!njName.trim() || !njRole.trim() || !njDept.trim() || !njManagerId || !njJoinDate) {
+      setNjError("Fill in Name, Role Title, Department, Hiring Manager, and Joining Date.");
+      return;
+    }
+    setNjBusy("draft");
+    setNjError(null);
+    try {
+      const res = await api.draftJoinerRoleTasks(
+        {
+          role_title: njRole.trim(),
+          department: njDept.trim(),
+          entity: njEntity.trim(),
+        },
+        currentUser.id
+      );
+      setNjProvider(res.provider);
+      setNjDraftTasks(res.draft_tasks.map((t) => ({ ...t, included: true })));
+      setAddJoinerStep(2);
+    } catch (err) {
+      setNjError(err instanceof ApiError ? err.message : "Failed to draft role tasks.");
+    } finally {
+      setNjBusy(null);
+    }
+  };
+
+  const handleCreateJoiner = async () => {
+    if (!njName.trim() || !njRole.trim() || !njDept.trim() || !njManagerId || !njJoinDate) {
+      setNjError("Name, Role Title, Department, Hiring Manager, and Joining Date are required.");
+      return;
+    }
+    setNjBusy("create");
+    setNjError(null);
+    try {
+      const approved = njDraftTasks
+        .filter((t) => t.included && t.title.trim())
+        .map(({ included: _inc, ...rest }) => rest);
+      const res = await api.createJoiner(
+        {
+          name: njName.trim(),
+          role_title: njRole.trim(),
+          department: njDept.trim(),
+          entity: njEntity.trim(),
+          manager_id: njManagerId,
+          joining_date: njJoinDate,
+          approved_tasks: approved,
+        },
+        currentUser.id
+      );
+      setAddJoinerOpen(false);
+      onToast(
+        "success",
+        `Added ${res.employee.name} (${res.base_tasks} base + ${res.custom_tasks} role tasks)`
+      );
+      await loadAll();
+      onUsersChanged?.();
+      onDataChanged();
+    } catch (err) {
+      setNjError(err instanceof ApiError ? err.message : "Failed to create joiner.");
+    } finally {
+      setNjBusy(null);
+    }
+  };
+
   const handleTargetRoleChange = (role: string) => {
     setTargetRole(role);
     const preset = ROLE_PRESETS[role];
@@ -909,16 +1007,26 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
             </div>
           </section>
 
-          {/* Full 5-Joiner Roster */}
+          {/* Full Joiner Roster */}
           <section className="rw-card p-0 overflow-hidden">
-            <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
-              <h2 className="text-[15px] font-semibold text-[#1C1917]">All New Joiners</h2>
-              <span className="text-[12px] text-[#78716C] rw-tabular">
-                Surveys: {overview.survey_summary.total_responses}
-                {overview.survey_summary.avg_score !== null
-                  ? ` (avg ${overview.survey_summary.avg_score}/5)`
-                  : ""}
-              </span>
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E5E4] px-6 py-4">
+              <div className="flex items-center gap-3">
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">All New Joiners</h2>
+                <span className="text-[12px] text-[#78716C] rw-tabular">
+                  Surveys: {overview.survey_summary.total_responses}
+                  {overview.survey_summary.avg_score !== null
+                    ? ` (avg ${overview.survey_summary.avg_score}/5)`
+                    : ""}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={openAddJoinerModal}
+                className="rw-btn-primary py-1.5 text-[12px]"
+              >
+                <Plus className="h-3.5 w-3.5" />
+                Add Joiner
+              </button>
             </div>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-[13px]">
@@ -2069,6 +2177,286 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
           </div>
         </div>
       )}
+
+      {/* Centered 2-Step Add New Joiner Modal */}
+      {addJoinerOpen && (() => {
+        const leaders = allUsers.filter((u) => u.role_type === "manager" || u.role_type === "hr");
+        const canDraft = Boolean(
+          njName.trim() && njRole.trim() && njDept.trim() && njManagerId && njJoinDate
+        );
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/35 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="Add New Joiner"
+          >
+            <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-[#E7E5E4] bg-[#FFFFFF]">
+              <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
+                <div>
+                  <h2 className="text-[15px] font-semibold text-[#1C1917]">
+                    Add New Joiner — Step {addJoinerStep} of 2
+                  </h2>
+                  <p className="text-[12px] text-[#78716C]">
+                    {addJoinerStep === 1
+                      ? "Enter joiner details for any role (free-text supported)."
+                      : "Review and approve AI-drafted role-specific onboarding tasks."}
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setAddJoinerOpen(false)}
+                  disabled={njBusy !== null}
+                  className="rw-btn-ghost p-1.5"
+                  aria-label="Close modal"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-4">
+                {njError && (
+                  <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] text-[#991B1B]">
+                    {njError}
+                  </div>
+                )}
+
+                {addJoinerStep === 1 ? (
+                  <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+                    <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E] sm:col-span-2">
+                      <span>Full Name</span>
+                      <input
+                        type="text"
+                        value={njName}
+                        onChange={(e) => setNjName(e.target.value)}
+                        placeholder="e.g., Meera Krishnan"
+                        className="rw-input w-full"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
+                      <span>Role Title</span>
+                      <input
+                        type="text"
+                        value={njRole}
+                        onChange={(e) => setNjRole(e.target.value)}
+                        placeholder="e.g., SDE, Intern, Product Manager, Sales, TA..."
+                        className="rw-input w-full"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
+                      <span>Department</span>
+                      <input
+                        type="text"
+                        value={njDept}
+                        onChange={(e) => setNjDept(e.target.value)}
+                        placeholder="e.g., Engineering, Growth, Talent Acquisition..."
+                        className="rw-input w-full"
+                      />
+                    </label>
+                    <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
+                      <span>Entity</span>
+                      <select
+                        value={njEntity}
+                        onChange={(e) => setNjEntity(e.target.value)}
+                        className="rw-input w-full"
+                      >
+                        <option value="Snapdeal">Snapdeal</option>
+                        <option value="Unicommerce">Unicommerce</option>
+                        <option value="Shipway">Shipway</option>
+                        <option value="Stellaro">Stellaro</option>
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E]">
+                      <span>Hiring Manager</span>
+                      <select
+                        value={njManagerId}
+                        onChange={(e) => setNjManagerId(e.target.value)}
+                        className="rw-input w-full"
+                      >
+                        {leaders.map((m) => (
+                          <option key={m.id} value={m.id}>
+                            {m.name} ({m.department})
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    <label className="flex flex-col gap-1 text-[12px] font-medium text-[#57534E] sm:col-span-2">
+                      <span>Joining Date</span>
+                      <input
+                        type="date"
+                        value={njJoinDate}
+                        onChange={(e) => setNjJoinDate(e.target.value)}
+                        className="rw-input w-full sm:w-52 rw-tabular"
+                      />
+                    </label>
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] px-4 py-2.5 text-[12px] text-[#57534E]">
+                      <span>
+                        + 22 standard LaUnChpad tasks (including POSH compliance lock) will attach automatically.
+                      </span>
+                      {njProvider && (
+                        <span
+                          className={
+                            njProvider === "groq_live"
+                              ? "rw-badge rw-badge-success"
+                              : njProvider === "fallback_live"
+                                ? "rw-badge rw-badge-accent"
+                                : "rw-badge"
+                          }
+                        >
+                          Drafted by: {njProvider}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="space-y-3">
+                      {njDraftTasks.map((t, idx) => (
+                        <div
+                          key={idx}
+                          className="space-y-2.5 rounded-lg border border-[#E7E5E4] bg-[#FFFFFF] p-4"
+                        >
+                          <div className="flex items-start gap-2.5">
+                            <input
+                              type="checkbox"
+                              className="mt-2"
+                              checked={t.included}
+                              onChange={(e) =>
+                                setNjDraftTasks((prev) =>
+                                  prev.map((row, i) =>
+                                    i === idx ? { ...row, included: e.target.checked } : row
+                                  )
+                                )
+                              }
+                            />
+                            <div className="min-w-0 flex-1 space-y-2">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <input
+                                  type="text"
+                                  value={t.title}
+                                  onChange={(e) =>
+                                    setNjDraftTasks((prev) =>
+                                      prev.map((row, i) =>
+                                        i === idx ? { ...row, title: e.target.value } : row
+                                      )
+                                    )
+                                  }
+                                  className="rw-input min-w-[200px] flex-1 font-medium"
+                                />
+                                {t.is_first_win && (
+                                  <span className="rw-badge rw-badge-accent">First Win</span>
+                                )}
+                              </div>
+                              <p className="text-[12px] text-[#78716C]">{t.description}</p>
+                              <div className="flex flex-wrap items-center gap-2">
+                                <select
+                                  value={t.owner}
+                                  onChange={(e) =>
+                                    setNjDraftTasks((prev) =>
+                                      prev.map((row, i) =>
+                                        i === idx
+                                          ? { ...row, owner: e.target.value as DraftRoleTask["owner"] }
+                                          : row
+                                      )
+                                    )
+                                  }
+                                  className="rw-input py-1 text-[12px]"
+                                >
+                                  <option value="joiner">Joiner</option>
+                                  <option value="manager">Manager</option>
+                                  <option value="hr">HR</option>
+                                </select>
+                                <select
+                                  value={t.phase}
+                                  onChange={(e) =>
+                                    setNjDraftTasks((prev) =>
+                                      prev.map((row, i) =>
+                                        i === idx
+                                          ? { ...row, phase: e.target.value as DraftRoleTask["phase"] }
+                                          : row
+                                      )
+                                    )
+                                  }
+                                  className="rw-input py-1 text-[12px]"
+                                >
+                                  <option value="pre_joining">Pre-Joining</option>
+                                  <option value="day_1_30">Day 1–30</option>
+                                  <option value="day_30_90">Day 30–90</option>
+                                </select>
+                                <span className="rw-badge">{t.pillar}</span>
+                                <span className="text-[11.5px] text-[#78716C] rw-tabular">
+                                  Day {t.due_day_offset}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[#E7E5E4] px-6 py-3">
+                <div>
+                  {addJoinerStep === 2 && (
+                    <button
+                      type="button"
+                      onClick={() => setAddJoinerStep(1)}
+                      disabled={njBusy !== null}
+                      className="rw-btn-ghost"
+                    >
+                      Back
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setAddJoinerOpen(false)}
+                    disabled={njBusy !== null}
+                    className="rw-btn-ghost"
+                  >
+                    Cancel
+                  </button>
+                  {addJoinerStep === 1 ? (
+                    <button
+                      type="button"
+                      disabled={!canDraft || njBusy !== null}
+                      onClick={handleDraftJoinerTasks}
+                      className="rw-btn-primary"
+                    >
+                      {njBusy === "draft" ? "Drafting…" : "Draft Role Tasks (AI)"}
+                    </button>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        disabled={njBusy !== null}
+                        onClick={handleDraftJoinerTasks}
+                        className="rw-btn-ghost"
+                      >
+                        <RefreshCw className="h-3.5 w-3.5" />
+                        {njBusy === "draft" ? "Regenerating…" : "Regenerate"}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!canDraft || njBusy !== null}
+                        onClick={handleCreateJoiner}
+                        className="rw-btn-primary"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        {njBusy === "create" ? "Creating…" : "Approve & Create Joiner"}
+                      </button>
+                    </>
+                  )}
+                </div>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }

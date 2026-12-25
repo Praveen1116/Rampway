@@ -423,3 +423,25 @@ export interface QuizSubmitResult {
   }>;
 }
 
+export interface DraftRoleTask {
+  title: string;
+  description: string;
+  owner: "joiner" | "manager" | "hr";
+  phase: "pre_joining" | "day_1_30" | "day_30_90";
+  pillar: "Understand" | "Connect" | "Build" | "Contribute";
+  due_day_offset: number;
+  is_first_win: boolean;
+}
+
+export interface DraftRoleTasksResponse {
+  provider: "groq_live" | "fallback_live" | "offline_fallback";
+  draft_tasks: DraftRoleTask[];
+}
+
+export interface CreateJoinerResponse {
+  employee: Employee & { sensitive_access_status: "LOCKED" | "UNLOCKED" };
+  base_tasks: number;
+  custom_tasks: number;
+  total_tasks: number;
+}
+
