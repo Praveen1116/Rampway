@@ -1,4 +1,5 @@
 import json
+import re
 from collections import defaultdict
 from datetime import datetime, timedelta, timezone
 from typing import Optional
@@ -102,6 +103,58 @@ def _append_audit(
     )
 
 
+_LOW_SURVEY_EVENT_RE = re.compile(
+    r"^(?P<prefix>.+?)\s+submitted\s+(?P<stype>day_30|day_90|Day-30|Day-90)\s+survey\s*\((?P<score>[12])/5\)\s*$",
+    re.IGNORECASE,
+)
+_LOW_SURVEY_SIGNAL_RE = re.compile(
+    r"^Low\s+(?P<stype>day_30|day_90)\s+survey\s+score\s*\([12]/5\)(?P<tail>.*)$",
+    re.IGNORECASE,
+)
+
+
+def _survey_label(stype: str) -> str:
+    return "Day-30" if stype.lower() == "day_30" or stype.lower() == "day-30" else "Day-90"
+
+
+def _redact_event_for_manager(event: ActivityEvent) -> ActivityEventOut:
+    out = ActivityEventOut.model_validate(event)
+    if event.event_type != "survey_submitted":
+        return out
+    meta: dict = {}
+    try:
+        meta = json.loads(event.metadata_json or "{}")
+    except json.JSONDecodeError:
+        meta = {}
+    score = meta.get("score")
+    match = _LOW_SURVEY_EVENT_RE.match(event.title or "")
+    if (isinstance(score, int) and score <= 2) or match:
+        stype = str(meta.get("survey_type") or (match.group("stype") if match else "day_30"))
+        prefix = match.group("prefix") if match else (event.title.split(" submitted ")[0] if " submitted " in (event.title or "") else "Joiner")
+        safe_meta = {k: v for k, v in meta.items() if k != "score"}
+        safe_meta["redacted"] = True
+        return out.model_copy(
+            update={
+                "title": f"{prefix} submitted {_survey_label(stype)} survey (under HR review)",
+                "metadata_json": json.dumps(safe_meta),
+            }
+        )
+    return out
+
+
+def _redact_risk_signals_for_manager(signals: list[str]) -> list[str]:
+    result: list[str] = []
+    for sig in signals:
+        m = _LOW_SURVEY_SIGNAL_RE.match(sig)
+        if m:
+            result.append(
+                f"Confidential {_survey_label(m.group('stype'))} survey under HR review{m.group('tail')}"
+            )
+        else:
+            result.append(sig)
+    return result
+
+
 def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> DashboardOut:
     templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
     emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
@@ -113,7 +166,11 @@ def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> Das
     )
     events_q = db.query(ActivityEvent).filter_by(employee_id=emp.id)
     if viewer_role == "joiner":
-        events_q = events_q.filter(ActivityEvent.event_type != "manual_note")
+        events_q = events_q.filter(
+            ActivityEvent.event_type.notin_(["manual_note", "negative_survey_escalated"])
+        )
+    elif viewer_role == "manager":
+        events_q = events_q.filter(ActivityEvent.event_type != "negative_survey_escalated")
     events = (
         events_q
         .order_by(ActivityEvent.created_at.desc())
@@ -122,14 +179,38 @@ def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> Das
     )
     manager = db.get(Employee, emp.manager_id) if emp.manager_id else None
 
+    serialized_surveys: list[SurveyOut] = []
+    for s in surveys:
+        out = SurveyOut.model_validate(s)
+        if viewer_role == "manager" and s.score <= 2:
+            out = out.model_copy(
+                update={
+                    "score": None,
+                    "comment": "Under confidential HR review",
+                    "redacted": True,
+                }
+            )
+        serialized_surveys.append(out)
+
+    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys)
+    if viewer_role == "manager":
+        metrics = metrics.model_copy(
+            update={"risk_signals": _redact_risk_signals_for_manager(metrics.risk_signals)}
+        )
+
+    serialized_events = [
+        _redact_event_for_manager(e) if viewer_role == "manager" else ActivityEventOut.model_validate(e)
+        for e in events
+    ]
+
     return DashboardOut(
         employee=EmployeeOut.model_validate(emp),
         manager=EmployeeOut.model_validate(manager) if manager else None,
         welcome_line=welcome_line(emp.entity),
-        metrics=compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys),
+        metrics=metrics,
         tasks=build_task_items(emp_tasks, templates_by_key),
-        surveys=[SurveyOut.model_validate(s) for s in surveys],
-        recent_events=[ActivityEventOut.model_validate(e) for e in events],
+        surveys=serialized_surveys,
+        recent_events=serialized_events,
     )
 
 
@@ -346,6 +427,82 @@ def submit_survey(
         target_id=str(survey.id),
         details={"employee_id": emp.id, "survey_type": payload.survey_type, "score": payload.score},
     )
+
+    # Automatic confidential escalation to HR on negative survey (score <= 2)
+    if payload.score <= 2:
+        from backend.ai_routes import _upsert_pending_action
+
+        hr_lead = (
+            db.get(Employee, "hr_ananya")
+            or db.query(Employee).filter_by(role_type="hr").order_by(Employee.id.asc()).first()
+        )
+        if hr_lead is not None:
+            survey_label = "Day-30" if payload.survey_type == "day_30" else "Day-90"
+            hr_first = hr_lead.name.split()[0] if hr_lead.name else "HR"
+            comment_text = (payload.comment or "").strip() or "No comment provided."
+            subject = f"[CRITICAL] Confidential {survey_label} Feedback — {emp.name} ({payload.score}/5)"
+            draft_body = "\n".join(
+                [
+                    f"Hi {hr_first},",
+                    "",
+                    f"{emp.name} ({emp.designation}, {emp.entity}) submitted a negative {survey_label} experience survey scoring {payload.score}/5.",
+                    "",
+                    "Confidential comment (for HR eyes only — hidden from Hiring Manager):",
+                    f"\"{comment_text}\"",
+                    "",
+                    "Suggested next step:",
+                    "- Schedule a confidential 1:1 check-in with the joiner before involving the hiring manager.",
+                    "- Review recent onboarding blockers and manager delivery trends in Rampway HR Overview.",
+                    "",
+                    "Thanks,",
+                    "Rampway AI People Innovation",
+                ]
+            )
+            action, deduped = _upsert_pending_action(
+                db,
+                action_type="negative_survey_hr_review",
+                target_owner_id=hr_lead.id,
+                target_role="hr",
+                recipient_email=hr_lead.email,
+                priority="critical",
+                bundled_employee_ids=[emp.id],
+                subject=subject,
+                draft_body=draft_body,
+                employee_id=emp.id,
+            )
+            db.add(
+                ActivityEvent(
+                    employee_id=emp.id,
+                    event_type="negative_survey_escalated",
+                    title=f"Confidential {survey_label} negative feedback ({payload.score}/5) escalated to HR",
+                    actor_id=user.id,
+                    importance="high",
+                    metadata_json=json.dumps({
+                        "survey_id": survey.id,
+                        "survey_type": payload.survey_type,
+                        "score": payload.score,
+                        "action_id": action.id,
+                    }),
+                )
+            )
+            _append_audit(
+                db,
+                actor=user,
+                action="negative_survey_escalated_to_hr",
+                target_type="survey",
+                target_id=str(survey.id),
+                pii_masked=True,
+                details={
+                    "employee_id": emp.id,
+                    "survey_type": payload.survey_type,
+                    "score": payload.score,
+                    "action_id": action.id,
+                    "deduped": deduped,
+                    "draft_operation": "updated" if deduped else "created",
+                    "recipient_role": "hr",
+                },
+            )
+
     db.commit()
     db.refresh(survey)
     return SurveyOut.model_validate(survey)

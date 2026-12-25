@@ -43,7 +43,10 @@ from backend.rag import (
 from backend.routes import (
     _append_audit,
     _assert_can_view_employee,
+    _redact_event_for_manager,
+    _redact_risk_signals_for_manager,
     _require_hr,
+    _survey_label,
     get_current_user,
 )
 from backend.scoring import build_task_items, compute_employee_metrics
@@ -428,7 +431,7 @@ def trigger_employee_review(
     emp = _get_employee_or_404(db, employee_id)
     _assert_hr_or_manager(user, emp)
 
-    result = run_employee_review(emp.id, db)
+    result = run_employee_review(emp.id, db, viewer_role=user.role_type)
 
     target_owner_id = emp.manager_id or user.id
     target_owner = db.get(Employee, target_owner_id)
@@ -1020,9 +1023,11 @@ def sync_living_brief_to_notion(
         .order_by(Survey.submitted_at.desc())
         .all()
     )
+    events_q = db.query(ActivityEvent).filter_by(employee_id=emp.id)
+    if user.role_type == "manager":
+        events_q = events_q.filter(ActivityEvent.event_type != "negative_survey_escalated")
     events = (
-        db.query(ActivityEvent)
-        .filter_by(employee_id=emp.id)
+        events_q
         .order_by(ActivityEvent.created_at.desc())
         .limit(5)
         .all()
@@ -1046,6 +1051,15 @@ def sync_living_brief_to_notion(
         for n in manual_notes
     ]
 
+    risk_signals_out = (
+        _redact_risk_signals_for_manager(metrics.risk_signals)
+        if user.role_type == "manager"
+        else metrics.risk_signals
+    )
+    activity_titles = [
+        _redact_event_for_manager(e).title if user.role_type == "manager" else e.title
+        for e in events
+    ]
     title = f"Rampway 30/90 Living Brief — {emp.name} ({emp.entity})"
     sections: dict[str, Any] = {
         "Snapshot": (
@@ -1054,14 +1068,19 @@ def sync_living_brief_to_notion(
             f"Joiner Output: {metrics.joiner_output_pct}% | Company Delivery: {metrics.company_delivery_pct}% | "
             f"Health: {metrics.health_score}/100 | Access: {metrics.sensitive_access_status}"
         ),
-        "Risk Signals & Blockers": metrics.risk_signals or ["No active risk signals."],
+        "Risk Signals & Blockers": risk_signals_out or ["No active risk signals."],
         "Recent Completed Milestones": completed_titles or ["No milestones completed yet."],
         "Upcoming / Pending Tasks": pending_titles or ["All onboarding tasks completed."],
         "Experience Surveys": [
-            f"{s.survey_type}: {s.score}/5 — {s.comment or 'No comment'}" for s in surveys
+            (
+                f"{_survey_label(s.survey_type)}: Submitted (under confidential HR review)"
+                if user.role_type == "manager" and s.score <= 2
+                else f"{_survey_label(s.survey_type)}: {s.score}/5 — {s.comment or 'No comment'}"
+            )
+            for s in surveys
         ] or ["No surveys submitted yet."],
         "Reviewer & HR Notes": formatted_notes or ["No reviewer or HR notes yet."],
-        "Recent Activity": [e.title for e in events] or ["No recent activity."],
+        "Recent Activity": activity_titles or ["No recent activity."],
     }
 
     notion_res = sync_brief_to_notion(title=title, sections=sections, approved=True)

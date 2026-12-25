@@ -735,6 +735,55 @@ export function ManagerView({
         </section>
       )}
 
+      {/* Experience Surveys — confidential comments redacted for managers */}
+      {detail && detail.surveys.length > 0 && (
+        <section className="rw-card space-y-3">
+          <h3 className="text-[14px] font-semibold text-[#1C1917]">
+            Experience Surveys — {detail.employee.name}
+          </h3>
+          <ul className="divide-y divide-[#E7E5E4]">
+            {detail.surveys.map((s) => {
+              const isRedacted = Boolean(s.redacted) || s.score === null;
+              const label = s.survey_type === "day_30" ? "Day-30" : "Day-90";
+              return (
+                <li key={s.id} className="space-y-1 py-2.5 text-[12.5px]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      {isRedacted ? (
+                        <span className="text-[12.5px] font-medium text-[#57534E]">
+                          {label} Survey · Submitted (under confidential HR review)
+                        </span>
+                      ) : (
+                        <>
+                          <span className="font-medium text-[#1C1917]">
+                            {label} Survey
+                          </span>
+                          <span
+                            className={
+                              s.score! === 3
+                                ? "rw-badge rw-badge-warning rw-tabular"
+                                : "rw-badge rw-badge-success rw-tabular"
+                            }
+                          >
+                            {s.score}/5
+                          </span>
+                        </>
+                      )}
+                    </div>
+                    <span className="text-[11px] text-[#78716C] rw-tabular">
+                      {formatIST(s.submitted_at)}
+                    </span>
+                  </div>
+                  {!isRedacted && s.comment && (
+                    <p className="text-[12px] text-[#57534E]">{s.comment}</p>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      )}
+
       {/* Notion Sync Optional Note Modal */}
       {notionTarget && (
         <div

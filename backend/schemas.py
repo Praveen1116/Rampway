@@ -85,8 +85,9 @@ class SurveyOut(BaseModel):
     id: int
     employee_id: str
     survey_type: str
-    score: int
+    score: Optional[int] = None
     comment: Optional[str] = None
+    redacted: bool = False
     submitted_at: datetime
 
     model_config = {"from_attributes": True}

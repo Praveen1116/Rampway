@@ -608,7 +608,7 @@ export function JoinerView({
                       </span>
                       <span
                         className={
-                          s.score <= 2
+                          (s.score ?? 0) <= 2
                             ? "rw-badge rw-badge-danger rw-tabular"
                             : s.score === 3
                               ? "rw-badge rw-badge-warning rw-tabular"

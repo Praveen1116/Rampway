@@ -263,10 +263,15 @@ class SurveySignalAgent(Executor):
         negative_surveys = [s for s in surveys if s["score"] <= 2]
         signals: list[str] = []
 
+        viewer_role = payload.get("viewer_role", "hr")
         for s in surveys:
             label = "NEGATIVE" if s["score"] <= 2 else ("NEUTRAL" if s["score"] == 3 else "POSITIVE")
-            comment = (s.get("comment") or "").strip()
-            signals.append(f"{s['survey_type']} survey {label} ({s['score']}/5): {comment or 'no comment'}")
+            if s["score"] <= 2 and viewer_role == "manager":
+                survey_label = "Day-30" if s["survey_type"] == "day_30" else "Day-90"
+                signals.append(f"Confidential {survey_label} feedback escalated to HR (under HR review)")
+            else:
+                comment = (s.get("comment") or "").strip()
+                signals.append(f"{s['survey_type']} survey {label} ({s['score']}/5): {comment or 'no comment'}")
 
         emp_debt = [d for d in process_debt if emp_id in d["affected_employee_ids"]]
         for d in emp_debt[:3]:
@@ -566,6 +571,7 @@ def _build_review_payload(
     employee_id: str,
     db_session: Session,
     user_question: str | None = None,
+    viewer_role: str = "hr",
 ) -> dict[str, Any]:
     emp = _resolve_employee(db_session, employee_id)
     all_employees = db_session.query(Employee).all()
@@ -600,6 +606,18 @@ def _build_review_payload(
     if emp.buddy_name:
         known_names.append(emp.buddy_name)
 
+    metrics_dict = metrics.model_dump()
+    if viewer_role == "manager":
+        metrics_dict["risk_signals"] = [
+            re.sub(
+                r"^Low\s+(day_30|day_90)\s+survey\s+score\s*\([12]/5\)",
+                lambda m: f"Confidential {'Day-30' if m.group(1).lower() == 'day_30' else 'Day-90'} survey under HR review",
+                sig,
+                flags=re.IGNORECASE,
+            )
+            for sig in metrics_dict["risk_signals"]
+        ]
+
     return {
         "employee": {
             "id": emp.id,
@@ -615,13 +633,18 @@ def _build_review_payload(
             if manager
             else None
         ),
-        "metrics": metrics.model_dump(),
+        "metrics": metrics_dict,
         "tasks": [t.model_dump(mode="json") for t in task_items],
+        "viewer_role": viewer_role,
         "surveys": [
             {
                 "survey_type": s.survey_type,
                 "score": s.score,
-                "comment": s.comment,
+                "comment": (
+                    "Confidential feedback escalated to HR"
+                    if viewer_role == "manager" and s.score <= 2
+                    else s.comment
+                ),
             }
             for s in surveys
         ],
@@ -637,9 +660,15 @@ def run_employee_review(
     employee_id: str,
     db_session: Session,
     user_question: str | None = None,
+    viewer_role: str = "hr",
 ) -> dict[str, Any]:
     """Run parallel Fan-Out / Fan-In onboarding review using Microsoft Agent Framework."""
-    payload = _build_review_payload(employee_id, db_session, user_question=user_question)
+    payload = _build_review_payload(
+        employee_id,
+        db_session,
+        user_question=user_question,
+        viewer_role=viewer_role,
+    )
 
     async def _execute() -> dict[str, Any]:
         dispatcher = ReviewDispatcher()

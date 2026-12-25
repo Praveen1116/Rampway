@@ -78,8 +78,9 @@ export interface Survey {
   id: number;
   employee_id: string;
   survey_type: SurveyType;
-  score: number;
+  score: number | null;
   comment: string | null;
+  redacted?: boolean;
   submitted_at: string;
 }
 
@@ -245,7 +246,8 @@ export interface ActionQueueItem {
   target_owner_name: string | null;
   target_owner_email: string | null;
   target_role: string;
-  priority: "critical" | "normal";
+  action_type?: string | null;
+  priority: "critical" | "high" | "normal";
   bundled_employee_ids: string[];
   subject: string;
   draft_body: string;

@@ -883,6 +883,9 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
                       <span className="text-[14px] font-semibold text-[#1C1917]">
                         {item.subject}
                       </span>
+                      {item.action_type === "negative_survey_hr_review" && (
+                        <span className="rw-badge">Confidential HR Review</span>
+                      )}
                       <span
                         className={
                           item.priority === "critical"
