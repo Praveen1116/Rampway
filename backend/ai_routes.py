@@ -1693,12 +1693,17 @@ def sync_living_brief_to_notion(
 
 
 @ai_router.get("/mcp/status")
-def mcp_status() -> list[dict[str, str]]:
+def mcp_status(
+    user: Employee = Depends(get_current_user),
+) -> list[dict[str, str]]:
     return get_mcp_registry_status()
 
 
 @ai_router.get("/mcp/tools")
-def mcp_tools() -> dict[str, Any]:
+def mcp_tools(
+    user: Employee = Depends(get_current_user),
+) -> dict[str, Any]:
+    _require_hr(user)
     return list_mcp_tools()
 
 
@@ -2591,11 +2596,28 @@ def submit_posh_quiz(
     user: Employee = Depends(get_current_user),
     db: Session = Depends(get_db),
 ) -> dict[str, Any]:
+    if user.role_type != "joiner":
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Only joiners can submit the POSH & PII proof quiz.",
+        )
+
     quiz = db.get(ComplianceQuiz, payload.quiz_id)
     if quiz is None or quiz.status != "active":
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Active POSH & PII quiz not found.",
+        )
+
+    prior_attempts = (
+        db.query(ComplianceQuizAttempt)
+        .filter_by(quiz_id=quiz.id, employee_id=user.id)
+        .all()
+    )
+    if any(a.passed for a in prior_attempts):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="POSH & PII Training is already verified complete.",
         )
 
     questions = json.loads(quiz.questions_json or "[]")
@@ -2628,11 +2650,6 @@ def submit_posh_quiz(
         )
 
     passed = score >= quiz.pass_threshold
-    prior_attempts = (
-        db.query(ComplianceQuizAttempt)
-        .filter_by(quiz_id=quiz.id, employee_id=user.id)
-        .all()
-    )
     attempt_number = len(prior_attempts) + 1
     failed_attempts = sum(1 for a in prior_attempts if not a.passed) + (0 if passed else 1)
 

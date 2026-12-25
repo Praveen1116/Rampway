@@ -303,8 +303,8 @@ export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, re
         api.getHROverview(currentUser.id),
         api.getActionQueue(currentUser.id),
         api.getAuditLogs(currentUser.id),
-        api.getMCPStatus(),
-        api.getMCPTools().catch((err) => ({
+        api.getMCPStatus(currentUser.id),
+        api.getMCPTools(currentUser.id).catch((err) => ({
           server: "rampway-mcp",
           protocol: "mcp",
           transport: "stdio",

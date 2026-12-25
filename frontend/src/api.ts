@@ -190,9 +190,11 @@ export const api = {
     });
   },
 
-  getMCPStatus: () => apiFetch<MCPConnector[]>("/api/mcp/status"),
+  getMCPStatus: (userId: string) =>
+    apiFetch<MCPConnector[]>("/api/mcp/status", { userId }),
 
-  getMCPTools: () => apiFetch<MCPToolsResponse>("/api/mcp/tools"),
+  getMCPTools: (userId: string) =>
+    apiFetch<MCPToolsResponse>("/api/mcp/tools", { userId }),
 
   getDemoClock: (userId: string) =>
     apiFetch<DemoClock>("/api/hr/demo-clock", { userId }),
