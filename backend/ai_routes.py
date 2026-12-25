@@ -57,7 +57,7 @@ from backend.routes import (
     _survey_label,
     get_current_user,
 )
-from backend.scoring import build_task_items, compute_employee_metrics
+from backend.scoring import build_task_items, compute_employee_metrics, compute_process_debt
 
 ai_router = APIRouter(prefix="/api")
 
@@ -666,6 +666,186 @@ def nudge_joiner(
     }
 
 
+def _copilot_owner_label(owner_type: str) -> str:
+    if owner_type in ("hr", "it"):
+        return owner_type.upper()
+    return owner_type.capitalize()
+
+
+def build_copilot_live_context(user: Employee, db: Session) -> str:
+    """Build a compact, deterministic, RBAC-scoped LIVE ONBOARDING SNAPSHOT for Copilot.
+
+    Strictly enforces:
+      - Joiner: self only (no other employees, no manual_note, no manager/HR queue).
+      - Manager: direct reports only; negative surveys redacted (no low score, no raw comment).
+      - HR: org summary + 1-line per joiner + process debt + pending approvals (no raw negative survey text).
+    """
+    demo_now = get_demo_now(db)
+    demo_today = demo_now.date()
+    templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
+
+    if user.role_type == "joiner":
+        emp_tasks = db.query(EmployeeTask).filter_by(employee_id=user.id).all()
+        surveys = db.query(Survey).filter_by(employee_id=user.id).all()
+        metrics = compute_employee_metrics(user, emp_tasks, templates_by_key, surveys, today=demo_today)
+        items = build_task_items(emp_tasks, templates_by_key, today=demo_today)
+        title_by_key = {t.task_key: t.title for t in items}
+
+        unblocked_overdue = sorted(
+            [t for t in items if t.status != "completed" and not t.is_blocked and t.overdue_days > 0],
+            key=lambda x: -x.overdue_days,
+        )
+        blocked_items = [t for t in items if t.status != "completed" and t.is_blocked]
+
+        posh_task = next((t for t in items if t.is_compliance or t.task_key == "posh_pii_training"), None)
+        passed_attempt = (
+            db.query(ComplianceQuizAttempt)
+            .filter_by(employee_id=user.id, passed=True)
+            .first()
+        )
+        posh_status = (
+            "Passed"
+            if (passed_attempt is not None or (posh_task and posh_task.status == "completed"))
+            else "Not passed yet"
+        )
+        if metrics.first_win_completed:
+            fw_status = f"Achieved ({metrics.days_to_first_win}d)"
+        elif metrics.days_to_first_win is not None:
+            fw_status = f"Pending ({metrics.days_to_first_win}d elapsed)"
+        else:
+            fw_status = "Not assigned"
+
+        lines = [
+            f"LIVE ONBOARDING SNAPSHOT (Joiner View · {demo_today.isoformat()}):",
+            f"You: {user.name} | {user.designation} | {user.entity} | "
+            f"J {metrics.joiner_output_pct}% / C {metrics.company_delivery_pct}% | "
+            f"Health {metrics.health_score}/100 | Access {metrics.sensitive_access_status}",
+            f"First Real Win: {fw_status} | POSH Quiz: {posh_status}",
+        ]
+        if unblocked_overdue:
+            ov_txt = "; ".join(
+                f"{t.title} ({_copilot_owner_label(t.owner_type)}, overdue {t.overdue_days}d)"
+                for t in unblocked_overdue[:5]
+            )
+            lines.append(f"Unblocked overdue tasks: {ov_txt}")
+        else:
+            lines.append("Unblocked overdue tasks: None")
+        if blocked_items:
+            bl_txt = "; ".join(
+                f"{t.title} (waiting on {title_by_key.get(t.depends_on_key or '', t.depends_on_key or 'prerequisite')})"
+                for t in blocked_items[:4]
+            )
+            lines.append(f"Blocked tasks: {bl_txt}")
+        else:
+            lines.append("Blocked tasks: None")
+        return "\n".join(lines)
+
+    if user.role_type == "manager":
+        reports = (
+            db.query(Employee)
+            .filter_by(role_type="joiner", manager_id=user.id)
+            .order_by(Employee.name.asc())
+            .all()
+        )
+        lines = [
+            f"LIVE ONBOARDING SNAPSHOT (Manager View · {demo_today.isoformat()}):",
+            f"Manager: {user.name} | Direct reports: {len(reports)}",
+        ]
+        mgr_root_overdue: list[str] = []
+        for emp in reports:
+            emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
+            surveys = db.query(Survey).filter_by(employee_id=emp.id).all()
+            metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=demo_today)
+            items = build_task_items(emp_tasks, templates_by_key, today=demo_today)
+            ov_unblocked = sorted(
+                [t for t in items if t.status != "completed" and not t.is_blocked and t.overdue_days > 0],
+                key=lambda x: -x.overdue_days,
+            )
+            for t in ov_unblocked:
+                if t.owner_type == "manager":
+                    mgr_root_overdue.append(f"{t.title} ({emp.name}, overdue {t.overdue_days}d)")
+            ov_desc = "; ".join(
+                f"{t.title} ({_copilot_owner_label(t.owner_type)}, {t.overdue_days}d)"
+                for t in ov_unblocked[:3]
+            ) or "None"
+            neg_notes = [
+                f"{_survey_label(s.survey_type)} survey: Submitted (under confidential HR review)"
+                for s in surveys
+                if s.score <= 2
+            ]
+            survey_suffix = f" | {'; '.join(neg_notes)}" if neg_notes else ""
+            lines.append(
+                f"- {emp.name} | {emp.designation} | J {metrics.joiner_output_pct}% / C {metrics.company_delivery_pct}% | "
+                f"Health {metrics.health_score}/100 | Access {metrics.sensitive_access_status} | "
+                f"Overdue: {ov_desc}{survey_suffix}"
+            )
+        lines.append(
+            "Your overdue root-cause manager tasks: " + ("; ".join(mgr_root_overdue[:6]) or "None")
+        )
+        return "\n".join(lines)
+
+    # HR scope: org-wide summary + 1-line per joiner (no verbatim negative survey comments)
+    all_employees = db.query(Employee).all()
+    mgr_names = {e.id: e.name for e in all_employees}
+    joiners = sorted([e for e in all_employees if e.role_type == "joiner"], key=lambda e: e.name)
+    tasks_by_emp: dict[str, list[EmployeeTask]] = {}
+    for t in db.query(EmployeeTask).all():
+        tasks_by_emp.setdefault(t.employee_id, []).append(t)
+    surveys_by_emp: dict[str, list[Survey]] = {}
+    for s in db.query(Survey).all():
+        surveys_by_emp.setdefault(s.employee_id, []).append(s)
+
+    pending_queue = db.query(ActionQueueItem).filter_by(status="pending_approval").count()
+    debt = compute_process_debt(joiners, tasks_by_emp, templates_by_key, today=demo_today)
+
+    progresses: list[float] = []
+    healths: list[int] = []
+    locked_count = 0
+    overdue_hr_tasks = 0
+    joiner_lines: list[str] = []
+
+    for emp in joiners:
+        emp_tasks = tasks_by_emp.get(emp.id, [])
+        surveys = surveys_by_emp.get(emp.id, [])
+        metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=demo_today)
+        items = build_task_items(emp_tasks, templates_by_key, today=demo_today)
+        progresses.append(metrics.overall_progress_pct)
+        healths.append(metrics.health_score)
+        if metrics.sensitive_access_status == "LOCKED":
+            locked_count += 1
+        overdue_hr_tasks += sum(
+            1 for t in items if t.owner_type == "hr" and t.status != "completed" and t.overdue_days > 0
+        )
+        ov_rc = sorted(
+            [t for t in items if t.status != "completed" and not t.is_blocked and t.overdue_days > 0],
+            key=lambda x: -x.overdue_days,
+        )
+        oldest = f"{ov_rc[0].title} {ov_rc[0].overdue_days}d" if ov_rc else "none"
+        has_neg = any(s.score <= 2 for s in surveys)
+        survey_flag = " | negative survey escalated to HR" if has_neg else ""
+        mgr_label = mgr_names.get(emp.manager_id, "Unassigned") if emp.manager_id else "Unassigned"
+        joiner_lines.append(
+            f"- {emp.name} | {emp.entity} | Mgr: {mgr_label} | "
+            f"J {metrics.joiner_output_pct}% / C {metrics.company_delivery_pct}% | "
+            f"Health {metrics.health_score}/100 | Access {metrics.sensitive_access_status} | "
+            f"{len(ov_rc)} overdue root-cause (oldest: {oldest}){survey_flag}"
+        )
+
+    avg_prog = round(sum(progresses) / len(progresses), 1) if progresses else 0.0
+    avg_health = round(sum(healths) / len(healths), 1) if healths else 0.0
+    debt_txt = ", ".join(f"{d.title} ({d.affected_joiner_count} joiners)" for d in debt[:4]) or "None"
+
+    return "\n".join(
+        [
+            f"LIVE ONBOARDING SNAPSHOT (HR Org View · {demo_today.isoformat()}):",
+            f"Joiners: {len(joiners)} | Avg Progress: {avg_prog}% | Avg Health: {avg_health}/100 | "
+            f"LOCKED: {locked_count} | Pending Action Queue: {pending_queue} | Overdue HR Tasks: {overdue_hr_tasks}",
+            f"Process Debt (2+ joiners): {debt_txt}",
+            *joiner_lines,
+        ]
+    )
+
+
 @ai_router.post("/ai/copilot")
 def copilot_qa(
     payload: CopilotRequest,
@@ -779,62 +959,49 @@ def copilot_qa(
         cut = clean.rfind(" ", 0, max_len)
         return clean[: cut if cut > 0 else max_len].strip()
 
-    # Normal grounded RAG + role-aware Copilot flow
+    # Normal grounded RAG + live RBAC-scoped snapshot Copilot flow
     hits = hybrid_search(question, limit=3)
     citations = _dedupe_citations(hits)
     policy_snippets = "\n".join(
         f"[{h['source_file']} p.{h['page']}] {_word_safe_trim(h['text'], 380)}" for h in hits
     ) or "No matching policy snippets found."
 
-    role_context = f"User role: {user.role_type} ({user.name})."
-    known_names = [e.name for e in db.query(Employee).all() if e.name]
-
-    if context_emp is not None:
-        templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
-        emp_tasks = db.query(EmployeeTask).filter_by(employee_id=context_emp.id).all()
-        surveys = db.query(Survey).filter_by(employee_id=context_emp.id).all()
-        today = get_demo_today(db)
-        metrics = compute_employee_metrics(context_emp, emp_tasks, templates_by_key, surveys, today=today)
-        items = build_task_items(emp_tasks, templates_by_key, today=today)
-        pending = [t.title for t in items if t.status != "completed"][:4]
-        role_context += (
-            f"\nContext employee: {context_emp.name} ({context_emp.designation}, {context_emp.entity}). "
-            f"Progress: {metrics.overall_progress_pct}%, Health: {metrics.health_score}/100, "
-            f"Sensitive access: {metrics.sensitive_access_status}. "
-            f"Top pending tasks: {', '.join(pending) or 'None'}."
-        )
+    live_snapshot = build_copilot_live_context(user, db)
+    if user.role_type == "joiner":
+        known_names = [user.name] if user.name else []
+    elif user.role_type == "manager":
+        reports = db.query(Employee).filter_by(role_type="joiner", manager_id=user.id).all()
+        known_names = [user.name] + [r.name for r in reports if r.name]
+    else:
+        known_names = [e.name for e in db.query(Employee).all() if e.name]
 
     def _fallback_answer(_prompt: str) -> str:
         top = hits[0] if hits else None
         q_lower = question.lower()
-        if "action plan" in q_lower or "pending hr" in q_lower or "approvals" in q_lower:
-            base = (
-                "1) Review critical items first in HR View → Action Queue (start with any compliance locks or confidential escalations).\n"
-                "2) Approve & Send bundled reminders once verified, or Dismiss stale drafts.\n"
-                "3) Follow up on remaining overdue HR-owned tasks from HR View → Overview."
-            )
+        if any(k in q_lower for k in ("attention", "blocked", "finish next", "status", "action plan", "pending hr", "approvals", "overdue", "week")):
+            base = live_snapshot
             if top:
-                return f"{base}\n\nPolicy reference ({top['source_file']} p.{top['page']}): {_word_safe_trim(top['text'], 220)}"
+                return f"{base}\n\nPolicy reference ({top['source_file']} p.{top['page']}): {_word_safe_trim(top['text'], 200)}"
             return base
         if top:
             return (
                 f"Based on {top['source_file']} (p.{top['page']}): {_word_safe_trim(top['text'], 360)}"
             )
-        return "I couldn't find a matching policy section. Please check HR View → Overview or IT Support."
+        return live_snapshot
 
     llm_res = call_groq_text(
         system_prompt=(
             "You are Rampway Copilot, AceVector's concise 90-day onboarding assistant. "
-            "Answer strictly using the provided policy context, role status, and UI Navigation Guide below. "
-            "If asked whether a specific task is completed and the task status isn't present in the provided context, "
-            "never guess—direct the user to the exact Rampway view below to verify live status. "
-            "Cite source filenames inline when relevant. Keep answers under 4 sentences. "
-            "Write plain text only (no markdown like **bold**).\n\n"
+            "Answer strictly using the LIVE ONBOARDING SNAPSHOT, policy context, and UI Navigation Guide below. "
+            "For questions about live status, blockers, who needs attention, or next actions, ground every name, count, and status in the snapshot. "
+            "Never expose confidential negative survey scores or comments to managers. "
+            "If asked about a detail missing from context, never guess—direct the user to the exact Rampway view below. "
+            "Cite source filenames inline when referencing policies. Keep answers concise and plain text only (no markdown like **bold**).\n\n"
             f"{_UI_NAV_GUIDE}"
         ),
         user_prompt=(
             f"Question: {question}\n\n"
-            f"{role_context}\n\n"
+            f"{live_snapshot}\n\n"
             f"Policy context:\n{policy_snippets}"
         ),
         known_names=known_names,

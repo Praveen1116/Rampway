@@ -20,18 +20,18 @@ interface CopilotDrawerProps {
 
 const QUICK_PROMPTS: Record<RoleType, string[]> = {
   joiner: [
-    "What should I complete this week?",
+    "What should I finish next?",
     "What are the Day-1 office timings and dress code?",
     "When does sensitive system access unlock?",
     "How do Snapdeal, Unicommerce, and Stellaro connect?",
   ],
   manager: [
-    "Who needs my attention right now?",
+    "Which of my direct reports are blocked?",
     "What is the IT access SLA for GitHub and Jira?",
     "What is the POSH Week-1 mandate?",
   ],
   hr: [
-    "Where are the onboarding bottlenecks?",
+    "Who needs attention most this week?",
     "What is the official IC/POSH reporting contact?",
     "How do I file a POSH complaint?",
   ],
@@ -188,7 +188,7 @@ export function CopilotDrawer({
           <div className="min-w-0">
             <h2 className="text-[15px] font-semibold text-[#1C1917]">Rampway Copilot</h2>
             <p className="truncate text-[12px] text-[#78716C]">
-              Grounded in 5 policy PDFs · Viewing as {currentUser.name} ({formatLabel(currentUser.role_type)})
+              Live role-scoped data + 5 policy PDFs · Viewing as {currentUser.name} ({formatLabel(currentUser.role_type)})
             </p>
           </div>
           <div className="flex shrink-0 items-center gap-1.5">
