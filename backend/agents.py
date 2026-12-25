@@ -43,7 +43,7 @@ REVIEW_SCHEMA: dict[str, Any] = {
         "recommended_actions": {"type": "array", "items": {"type": "string"}},
         "draft_subject": {"type": "string"},
         "draft_body": {"type": "string"},
-        "draft_priority": {"type": "string", "enum": ["critical", "normal"]},
+        "draft_priority": {"type": "string", "enum": ["critical", "high", "normal"]},
     },
     "required": [
         "risk_level",
@@ -61,7 +61,7 @@ REVIEW_SCHEMA: dict[str, Any] = {
 DIGEST_SCHEMA: dict[str, Any] = {
     "type": "object",
     "properties": {
-        "priority": {"type": "string", "enum": ["critical", "normal"]},
+        "priority": {"type": "string", "enum": ["critical", "high", "normal"]},
         "subject": {"type": "string"},
         "executive_summary": {"type": "string"},
         "body": {"type": "string"},
@@ -76,6 +76,27 @@ _EMAIL_STYLE_RULE = (
     "Never use placeholders like [Your Name] or [Sender]. "
     "Always end emails with:\n\nThanks,\nRampway AI People Innovation"
 )
+
+
+def compute_deterministic_priority(
+    *,
+    sensitive_access_status: str,
+    health_score: int,
+    has_negative_survey: bool,
+    max_overdue_days: int,
+    has_blockers: bool,
+) -> str:
+    """Compute draft priority deterministically from employee signals (never LLM-guessed)."""
+    if (
+        sensitive_access_status == "LOCKED"
+        or health_score < 50
+        or has_negative_survey
+        or max_overdue_days >= 5
+    ):
+        return "critical"
+    if health_score < 75 or max_overdue_days >= 1 or has_blockers:
+        return "high"
+    return "normal"
 
 
 def _sanitize_email_body(body: str) -> str:
@@ -154,8 +175,9 @@ class DependencyLoadAgent(Executor):
                 f"Two-sided gap: joiner output {joiner_pct}% exceeds company delivery {company_pct}%"
             )
         for b in blockers[:3]:
+            timing = f"overdue {b['blocked_days']}d" if b["blocked_days"] > 0 else "due today"
             signals.append(
-                f"Blocker '{b['title']}' (owner: {b['owner_type']}, overdue {b['blocked_days']}d) "
+                f"Blocker '{b['title']}' (owner: {b['owner_type']}, {timing}) "
                 f"blocks {', '.join(b['blocked_task_keys'])}"
             )
         if metrics["days_to_first_win"] is not None:
@@ -372,6 +394,22 @@ class SynthesisActionAgent(Executor):
         else:
             risk_level = "low"
 
+        max_overdue_days = max(
+            (
+                int(t.get("overdue_days", 0))
+                for t in self._payload["tasks"]
+                if t.get("status") != "completed"
+            ),
+            default=0,
+        )
+        final_priority = compute_deterministic_priority(
+            sensitive_access_status=metrics["sensitive_access_status"],
+            health_score=int(metrics["health_score"]),
+            has_negative_survey=negative_survey,
+            max_overdue_days=max_overdue_days,
+            has_blockers=bool(dep.get("blocker_count", 0) > 0),
+        )
+
         # Build concise grounded prompt (PII masking runs automatically inside call_groq_structured)
         mgr_label = f"{mgr['name']} ({mgr['email']})" if mgr else "HR / People Operations"
         bundle_hint = (
@@ -425,21 +463,19 @@ class SynthesisActionAgent(Executor):
                     f"(health {metrics['health_score']}/100, progress {metrics['overall_progress_pct']}%)."
                 )
                 subject = f"[CRITICAL] POSH & PII Training Overdue — {emp['name']} (Access LOCKED)"
-                priority = "critical"
             elif primary_owner == "manager":
                 summary = (
                     f"{emp['name']} is on track ({metrics['joiner_output_pct']}% joiner output), "
                     f"but company delivery ({metrics['company_delivery_pct']}%) is lagging due to an overdue manager task."
                 )
                 subject = f"Action Needed: Unblock {emp['name']}'s onboarding milestone"
-                priority = "normal"
             else:
                 summary = (
                     f"{emp['name']} is at {metrics['overall_progress_pct']}% progress "
                     f"(health {metrics['health_score']}/100, access {metrics['sensitive_access_status']})."
                 )
                 subject = f"Onboarding Check-in Summary — {emp['name']}"
-                priority = "normal"
+            priority = final_priority
 
             body_lines = [
                 f"Hi {mgr['name'] if mgr else 'Team'},",
@@ -496,9 +532,8 @@ class SynthesisActionAgent(Executor):
             }
         )
 
-        # Ensure risk_level respects deterministic compliance safety floor
+        # Ensure risk_level respects compliance safety floor; priority is ALWAYS deterministic
         final_risk = "critical" if compliance_overdue else data["risk_level"]
-        final_priority = "critical" if compliance_overdue else data["draft_priority"]
 
         envelope = {
             "employee_id": emp["id"],
@@ -641,7 +676,8 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
     today = date.today()
 
     bundled_items: list[dict[str, Any]] = []
-    any_critical = False
+    priority_rank = {"normal": 0, "high": 1, "critical": 2}
+    digest_priority = "normal"
     known_names = [manager.name] + [r.name for r in reports]
 
     for emp in reports:
@@ -654,8 +690,19 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
             it for it in items
             if it.status != "completed" and (it.overdue_days > 0 or it.status == "in_progress" or it.is_compliance)
         ]
-        if metrics.sensitive_access_status == "LOCKED":
-            any_critical = True
+        max_overdue_days = max(
+            (it.overdue_days for it in items if it.status != "completed"),
+            default=0,
+        )
+        emp_priority = compute_deterministic_priority(
+            sensitive_access_status=metrics.sensitive_access_status,
+            health_score=int(metrics.health_score),
+            has_negative_survey=any(s.score <= 2 for s in surveys),
+            max_overdue_days=max_overdue_days,
+            has_blockers=bool(metrics.critical_path_blockers),
+        )
+        if priority_rank[emp_priority] > priority_rank[digest_priority]:
+            digest_priority = emp_priority
 
         bundled_items.append(
             {
@@ -667,14 +714,18 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
                 "sensitive_access_status": metrics.sensitive_access_status,
                 "pending_items": [
                     f"{p.title} ({p.owner_type}, {p.status}"
-                    + (f", overdue {p.overdue_days}d" if p.overdue_days else "")
+                    + (
+                        f", overdue {p.overdue_days}d"
+                        if p.overdue_days > 0
+                        else (", due today" if p.due_date == today else "")
+                    )
                     + ")"
                     for p in pending_actionable[:4]
                 ],
             }
         )
 
-    priority = "critical" if any_critical else "normal"
+    priority = digest_priority
     report_names = [b["name"] for b in bundled_items]
     digest_prompt = (
         f"Manager: {manager.name} ({manager.email})\n"
@@ -688,7 +739,7 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
 
     def _fallback_digest(_p: str) -> dict[str, Any]:
         subject = (
-            f"[{'CRITICAL' if priority == 'critical' else 'DIGEST'}] "
+            f"[{'CRITICAL' if priority == 'critical' else ('HIGH' if priority == 'high' else 'DIGEST')}] "
             f"Onboarding Action Digest ({len(bundled_items)} joiners: {', '.join(report_names)})"
         )
         lines = [
@@ -738,7 +789,7 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
         "draft_email": {
             "subject": data["subject"],
             "body": _sanitize_email_body(data["body"]),
-            "priority": "critical" if any_critical else data["priority"],
+            "priority": priority,
         },
         "executive_summary": data["executive_summary"],
         "latency_ms": latency_ms,

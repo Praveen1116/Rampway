@@ -54,4 +54,9 @@ def init_db() -> None:
     from backend import models  # noqa: F401
 
     Base.metadata.create_all(bind=engine)
+    # Lightweight additive migration for existing SQLite databases
+    with engine.begin() as conn:
+        cols = {row[1] for row in conn.exec_driver_sql("PRAGMA table_info(action_queue)")}
+        if "action_type" not in cols:
+            conn.exec_driver_sql("ALTER TABLE action_queue ADD COLUMN action_type VARCHAR(32)")
 

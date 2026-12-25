@@ -89,7 +89,8 @@ class ActionQueueItem(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     target_owner_id: Mapped[str] = mapped_column(String(64), ForeignKey("employees.id"), nullable=False)
     target_role: Mapped[str] = mapped_column(String(20), nullable=False)
-    priority: Mapped[str] = mapped_column(String(16), nullable=False, default="normal")  # critical / normal
+    action_type: Mapped[Optional[str]] = mapped_column(String(32), nullable=True, index=True)  # ai_review / joiner_nudge / manager_digest
+    priority: Mapped[str] = mapped_column(String(16), nullable=False, default="normal")  # critical / high / normal
     bundled_employee_ids_json: Mapped[str] = mapped_column(Text, nullable=False, default="[]")
     subject: Mapped[str] = mapped_column(String(200), nullable=False)
     draft_body: Mapped[str] = mapped_column(Text, nullable=False)

@@ -10,7 +10,12 @@ from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadF
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
-from backend.agents import _resolve_employee, run_bundled_manager_digest, run_employee_review
+from backend.agents import (
+    _resolve_employee,
+    compute_deterministic_priority,
+    run_bundled_manager_digest,
+    run_employee_review,
+)
 from backend.db import get_db
 from backend.llm import call_groq_text
 from backend.mcp_clients import (
@@ -227,6 +232,7 @@ class ActionQueueOut(BaseModel):
     target_owner_name: Optional[str] = None
     target_owner_email: Optional[str] = None
     target_role: str
+    action_type: Optional[str] = None
     priority: str
     bundled_employee_ids: list[str]
     subject: str
@@ -249,6 +255,7 @@ def _serialize_action(item: ActionQueueItem, emp_map: dict[str, Employee]) -> di
         target_owner_name=owner.name if owner else None,
         target_owner_email=owner.email if owner else None,
         target_role=item.target_role,
+        action_type=item.action_type,
         priority=item.priority,
         bundled_employee_ids=bundled,
         subject=item.subject,
@@ -289,6 +296,99 @@ def _dedupe_citations(hits: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return citations
 
 
+def _infer_legacy_action_type(item: ActionQueueItem) -> str:
+    if item.action_type:
+        return item.action_type
+    if item.target_role == "joiner":
+        return "joiner_nudge"
+    if "digest" in (item.subject or "").lower():
+        return "manager_digest"
+    return "ai_review"
+
+
+def _upsert_pending_action(
+    db: Session,
+    *,
+    action_type: str,
+    target_owner_id: str,
+    target_role: str,
+    recipient_email: str | None,
+    priority: str,
+    bundled_employee_ids: list[str],
+    subject: str,
+    draft_body: str,
+    employee_id: str | None = None,
+) -> tuple[ActionQueueItem, bool]:
+    """Update an existing pending_approval draft matching the logical key instead of duplicating.
+
+    Logical keys:
+      - Single-employee (ai_review, joiner_nudge): (employee_id, action_type, recipient_email)
+      - Bundled digest (manager_digest):           (action_type, recipient_email)
+    """
+    emp_map = {e.id: e for e in db.query(Employee).all()}
+    norm_recipient = (recipient_email or "").strip().lower()
+    bundled_json = json.dumps(bundled_employee_ids)
+
+    pending_rows = (
+        db.query(ActionQueueItem)
+        .filter_by(status="pending_approval")
+        .order_by(ActionQueueItem.id.desc())
+        .all()
+    )
+    existing: Optional[ActionQueueItem] = None
+    for row in pending_rows:
+        if _infer_legacy_action_type(row) != action_type:
+            continue
+        row_owner = emp_map.get(row.target_owner_id)
+        row_email = (row_owner.email if row_owner else "").strip().lower()
+        same_recipient = (
+            row_email == norm_recipient
+            if norm_recipient
+            else row.target_owner_id == target_owner_id
+        )
+        if not same_recipient:
+            continue
+
+        if action_type == "manager_digest":
+            existing = row
+            break
+
+        try:
+            row_emp_ids = json.loads(row.bundled_employee_ids_json or "[]")
+        except json.JSONDecodeError:
+            row_emp_ids = []
+        if employee_id and row_emp_ids == [employee_id]:
+            existing = row
+            break
+
+    if existing is not None:
+        existing.action_type = action_type
+        existing.target_owner_id = target_owner_id
+        existing.target_role = target_role
+        existing.priority = priority
+        existing.bundled_employee_ids_json = bundled_json
+        existing.subject = subject
+        existing.draft_body = draft_body
+        existing.created_at = utcnow()
+        existing.outcome_note = None
+        db.flush()
+        return existing, True
+
+    action = ActionQueueItem(
+        action_type=action_type,
+        target_owner_id=target_owner_id,
+        target_role=target_role,
+        priority=priority,
+        bundled_employee_ids_json=bundled_json,
+        subject=subject,
+        draft_body=draft_body,
+        status="pending_approval",
+    )
+    db.add(action)
+    db.flush()
+    return action, False
+
+
 @ai_router.post("/ai/review/{employee_id}")
 def trigger_employee_review(
     employee_id: str,
@@ -302,34 +402,38 @@ def trigger_employee_review(
 
     target_owner_id = emp.manager_id or user.id
     target_owner = db.get(Employee, target_owner_id)
-    action = ActionQueueItem(
+    action, deduped = _upsert_pending_action(
+        db,
+        action_type="ai_review",
         target_owner_id=target_owner_id,
         target_role=target_owner.role_type if target_owner else "manager",
+        recipient_email=target_owner.email if target_owner else None,
         priority=result["draft_email"]["priority"],
-        bundled_employee_ids_json=json.dumps([emp.id]),
+        bundled_employee_ids=[emp.id],
         subject=result["draft_email"]["subject"],
         draft_body=result["draft_email"]["body"],
-        status="pending_approval",
+        employee_id=emp.id,
     )
-    db.add(action)
-    db.flush()
 
     _append_audit(
         db,
         actor=user,
-        action="ai_review_generated",
+        action="ai_review_updated" if deduped else "ai_review_generated",
         target_type="employee",
         target_id=emp.id,
         pii_masked=True,
         details={
             "action_id": action.id,
+            "deduped": deduped,
+            "draft_operation": "updated" if deduped else "created",
             "mode": result["mode"],
             "risk_level": result["risk_level"],
+            "priority": result["draft_email"]["priority"],
             "primary_blocker_owner": result["primary_blocker_owner"],
         },
     )
     db.commit()
-    return {**result, "action_id": action.id}
+    return {**result, "action_id": action.id, "deduped": deduped}
 
 
 @ai_router.post("/ai/digest/{manager_id}")
@@ -352,34 +456,36 @@ def trigger_manager_digest(
 
     digest = run_bundled_manager_digest(mgr.id, db)
 
-    action = ActionQueueItem(
+    action, deduped = _upsert_pending_action(
+        db,
+        action_type="manager_digest",
         target_owner_id=mgr.id,
         target_role=mgr.role_type,
+        recipient_email=mgr.email,
         priority=digest["draft_email"]["priority"],
-        bundled_employee_ids_json=json.dumps(digest["bundled_employee_ids"]),
+        bundled_employee_ids=digest["bundled_employee_ids"],
         subject=digest["draft_email"]["subject"],
         draft_body=digest["draft_email"]["body"],
-        status="pending_approval",
     )
-    db.add(action)
-    db.flush()
 
     _append_audit(
         db,
         actor=user,
-        action="ai_digest_generated",
+        action="ai_digest_updated" if deduped else "ai_digest_generated",
         target_type="manager",
         target_id=mgr.id,
         pii_masked=True,
         details={
             "action_id": action.id,
+            "deduped": deduped,
+            "draft_operation": "updated" if deduped else "created",
             "mode": digest["mode"],
             "priority": digest["draft_email"]["priority"],
             "bundled_employee_ids": digest["bundled_employee_ids"],
         },
     )
     db.commit()
-    return {**digest, "action_id": action.id}
+    return {**digest, "action_id": action.id, "deduped": deduped}
 
 
 @ai_router.post("/ai/nudge-joiner/{employee_id}")
@@ -418,8 +524,17 @@ def nudge_joiner(
     # Sort overdue first (most overdue at top), then soonest due date
     pending.sort(key=lambda t: (0 if t.overdue_days > 0 else 1, -t.overdue_days, t.due_date))
 
+    surveys = db.query(Survey).filter_by(employee_id=emp.id).all()
+    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys)
     compliance_overdue = any(t.is_compliance and t.overdue_days > 0 for t in pending)
-    priority = "critical" if compliance_overdue else "normal"
+    max_overdue_days = max((t.overdue_days for t in items if t.status != "completed"), default=0)
+    priority = compute_deterministic_priority(
+        sensitive_access_status=metrics.sensitive_access_status,
+        health_score=int(metrics.health_score),
+        has_negative_survey=any(s.score <= 2 for s in surveys),
+        max_overdue_days=max_overdue_days,
+        has_blockers=bool(metrics.critical_path_blockers),
+    )
     first_name = emp.name.split()[0] if emp.name else "there"
 
     if compliance_overdue:
@@ -457,39 +572,44 @@ def nudge_joiner(
         ]
     )
 
-    action = ActionQueueItem(
+    action, deduped = _upsert_pending_action(
+        db,
+        action_type="joiner_nudge",
         target_owner_id=emp.id,
         target_role="joiner",
+        recipient_email=emp.email,
         priority=priority,
-        bundled_employee_ids_json=json.dumps([emp.id]),
+        bundled_employee_ids=[emp.id],
         subject=subject,
         draft_body=body,
-        status="pending_approval",
+        employee_id=emp.id,
     )
-    db.add(action)
-    db.flush()
 
     _append_audit(
         db,
         actor=user,
-        action="joiner_nudge_drafted",
+        action="joiner_nudge_updated" if deduped else "joiner_nudge_drafted",
         target_type="employee",
         target_id=emp.id,
         pii_masked=True,
         details={
             "action_id": action.id,
+            "deduped": deduped,
+            "draft_operation": "updated" if deduped else "created",
             "priority": priority,
             "pending_count": len(pending),
         },
     )
     db.commit()
 
+    verb = "updated" if deduped else "queued"
     return {
         "status": "queued",
         "action_id": action.id,
+        "deduped": deduped,
         "priority": priority,
         "pending_count": len(pending),
-        "message": f"Joiner nudge queued for HR approval (Action #{action.id}).",
+        "message": f"Joiner nudge {verb} for HR approval (Action #{action.id}).",
         "draft_email": {
             "subject": subject,
             "body": body,
