@@ -21,17 +21,20 @@ interface CopilotDrawerProps {
 const QUICK_PROMPTS: Record<RoleType, string[]> = {
   joiner: [
     "What should I finish next?",
+    "What did I do today?",
     "What are the Day-1 office timings and dress code?",
     "When does sensitive system access unlock?",
     "How do Snapdeal, Unicommerce, and Stellaro connect?",
   ],
   manager: [
     "Which of my direct reports are blocked?",
+    "What did I do today?",
     "What is the IT access SLA for GitHub and Jira?",
     "What is the POSH Week-1 mandate?",
   ],
   hr: [
     "Who needs attention most this week?",
+    "What did I do today?",
     "What is the official IC/POSH reporting contact?",
     "How do I file a POSH complaint?",
   ],

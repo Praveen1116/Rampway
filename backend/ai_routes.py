@@ -3,9 +3,10 @@
 import json
 import re
 import uuid
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
+from zoneinfo import ZoneInfo
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import JSONResponse
@@ -35,6 +36,7 @@ from backend.mcp_clients import (
 from backend.models import (
     ActionQueueItem,
     ActivityEvent,
+    AuditLog,
     ComplianceQuiz,
     ComplianceQuizAttempt,
     Employee,
@@ -673,6 +675,358 @@ def _copilot_owner_label(owner_type: str) -> str:
     return owner_type.capitalize()
 
 
+def _format_audit_summary(log: AuditLog, emp_names: dict[str, str]) -> str:
+    """Turn an audit log row into a concise, privacy-safe 1-line summary (no raw survey text)."""
+    action_map = {
+        "action_approved_and_sent": f"Approved & sent Action #{log.target_id}",
+        "action_dismissed": f"Dismissed Action #{log.target_id}",
+        "action_send_failed": f"Email send failed for Action #{log.target_id}",
+        "overdue_sweep_run": "Ran root-cause overdue sweep",
+        "overdue_escalated_to_hr": "Escalated unresolved overdue blockers to HR",
+        "demo_clock_advanced": "Advanced demo clock",
+        "demo_clock_reset": "Reset demo clock",
+        "posh_quiz_draft_generated": f"Generated POSH quiz draft (#{log.target_id})",
+        "posh_quiz_approved": f"Approved & published POSH quiz (#{log.target_id})",
+        "joiner_created": f"Created joiner {emp_names.get(log.target_id, log.target_id)}",
+        "policy_pdf_added": f"Added policy PDF {log.target_id}",
+        "policy_pdf_updated": f"Updated policy PDF {log.target_id}",
+        "ai_review_generated": f"Ran AI Review for {emp_names.get(log.target_id, log.target_id)}",
+        "ai_review_updated": f"Updated AI Review for {emp_names.get(log.target_id, log.target_id)}",
+        "ai_digest_generated": f"Drafted bundled digest for {emp_names.get(log.target_id, log.target_id)}",
+        "ai_digest_updated": f"Updated bundled digest for {emp_names.get(log.target_id, log.target_id)}",
+        "notion_brief_synced": f"Synced Notion brief for {emp_names.get(log.target_id, log.target_id)}",
+        "joiner_nudge_drafted": f"Drafted joiner nudge for {emp_names.get(log.target_id, log.target_id)}",
+        "joiner_nudge_updated": f"Updated joiner nudge for {emp_names.get(log.target_id, log.target_id)}",
+        "task_updated": f"Updated task #{log.target_id}",
+    }
+    if log.action == "task_updated":
+        try:
+            d = json.loads(log.details_json or "{}")
+            tk = d.get("task_key")
+            ns = d.get("new_status")
+            if tk and ns:
+                return f"Updated '{tk}' -> {ns}"
+            if tk:
+                return f"Updated '{tk}'"
+        except json.JSONDecodeError:
+            pass
+    return action_map.get(log.action, log.action.replace("_", " "))
+
+
+_IST = ZoneInfo("Asia/Kolkata")
+
+
+def _to_ist_date(dt: datetime | str | None) -> date | None:
+    if dt is None:
+        return None
+    if isinstance(dt, str):
+        raw = dt.strip()
+        if not raw:
+            return None
+        if raw.endswith("Z"):
+            raw = raw[:-1] + "+00:00"
+        raw = raw.replace(" ", "T", 1) if (" " in raw and "T" not in raw) else raw
+        try:
+            dt = datetime.fromisoformat(raw)
+        except ValueError:
+            try:
+                return date.fromisoformat(raw[:10])
+            except ValueError:
+                return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_IST).date()
+
+
+def _plural(count: int, singular: str, plural: str | None = None) -> str:
+    return f"{count} {singular if count == 1 else (plural or singular + 's')}"
+
+
+def _unique_names(ids: list[str], emp_names: dict[str, str], limit: int = 4) -> str:
+    names: list[str] = []
+    for eid in ids:
+        nm = emp_names.get(eid)
+        if nm and nm not in names:
+            names.append(nm)
+    if not names:
+        return ""
+    if len(names) <= limit:
+        return ", ".join(names)
+    return f"{', '.join(names[:limit])}, and {len(names) - limit} more"
+
+
+def _summarize_audit_logs_human(logs: list[AuditLog], emp_names: dict[str, str]) -> list[str]:
+    """Group and format audit log rows into crisp plain-English executive bullets.
+
+    Zero raw snake_case codes, zero database IDs, zero JSON, zero negative survey text.
+    """
+    counts: dict[str, int] = {}
+    targets: dict[str, list[str]] = {}
+    tasks_completed = 0
+    tasks_updated = 0
+
+    for log in logs:
+        act = log.action
+        if act == "task_updated":
+            try:
+                d = json.loads(log.details_json or "{}")
+                if d.get("new_status") == "completed":
+                    tasks_completed += 1
+                else:
+                    tasks_updated += 1
+            except json.JSONDecodeError:
+                tasks_updated += 1
+            continue
+        counts[act] = counts.get(act, 0) + 1
+        if log.target_id:
+            targets.setdefault(act, []).append(str(log.target_id))
+
+    bullets: list[str] = []
+
+    if counts.get("action_approved_and_sent"):
+        bullets.append(f"- Approved and sent {_plural(counts['action_approved_and_sent'], 'email')}")
+    if counts.get("action_dismissed"):
+        bullets.append(f"- Dismissed {_plural(counts['action_dismissed'], 'Action Queue item')}")
+    if counts.get("action_send_failed"):
+        bullets.append(f"- Encountered {_plural(counts['action_send_failed'], 'email send failure')} requiring retry")
+    if counts.get("joiner_created"):
+        who = _unique_names(targets.get("joiner_created", []), emp_names)
+        bullets.append(f"- Onboarded {_plural(counts['joiner_created'], 'new joiner')}{f' ({who})' if who else ''}")
+    if tasks_completed:
+        bullets.append(f"- Marked {_plural(tasks_completed, 'onboarding task')} complete")
+    if tasks_updated:
+        bullets.append(f"- Updated {_plural(tasks_updated, 'onboarding task')}")
+
+    sweep_n = counts.get("overdue_sweep_run", 0)
+    if sweep_n:
+        bullets.append("- Ran the overdue task sweep" if sweep_n == 1 else f"- Ran {sweep_n} overdue task sweeps")
+    if counts.get("overdue_escalated_to_hr"):
+        bullets.append("- Flagged unresolved overdue blockers for HR follow-up")
+    if counts.get("posh_quiz_approved"):
+        bullets.append("- Approved and published the POSH & PII proof quiz")
+    elif counts.get("posh_quiz_draft_generated"):
+        bullets.append("- Generated a POSH & PII proof quiz draft for review")
+
+    pol_n = counts.get("policy_pdf_added", 0) + counts.get("policy_pdf_updated", 0)
+    if pol_n:
+        bullets.append(f"- Updated {_plural(pol_n, 'company policy document')}")
+
+    rev_ids = targets.get("ai_review_generated", []) + targets.get("ai_review_updated", [])
+    if rev_ids:
+        who = _unique_names(rev_ids, emp_names)
+        bullets.append(f"- Ran AI onboarding reviews{f' for {who}' if who else ''}")
+
+    dig_ids = targets.get("ai_digest_generated", []) + targets.get("ai_digest_updated", [])
+    if dig_ids:
+        who = _unique_names(dig_ids, emp_names)
+        bullets.append(f"- Drafted bundled manager digests{f' for {who}' if who else ''}")
+
+    nudge_ids = targets.get("joiner_nudge_drafted", []) + targets.get("joiner_nudge_updated", [])
+    if nudge_ids:
+        who = _unique_names(nudge_ids, emp_names)
+        bullets.append(f"- Drafted follow-up nudges{f' for {who}' if who else ''}")
+
+    notion_ids = targets.get("notion_brief_synced", [])
+    if notion_ids:
+        who = _unique_names(notion_ids, emp_names)
+        bullets.append(f"- Synced Notion onboarding briefs{f' for {who}' if who else ''}")
+
+    if counts.get("demo_clock_advanced"):
+        bullets.append("- Simulated advancing the demo date")
+    if counts.get("demo_clock_reset"):
+        bullets.append("- Reset the demo date back to today")
+
+    return bullets
+
+
+def _clean_task_completion_title(title: str) -> str:
+    m = re.match(r"^(?P<who>.+?)\s+updated\s+'(?P<task>.+?)'\s*->\s*completed$", title or "")
+    if m:
+        return f"Completed {m.group('task')}"
+    return title
+
+
+def _build_todays_activity(
+    user: Employee,
+    db: Session,
+    demo_today: date,
+    report_ids: set[str] | None = None,
+) -> list[str]:
+    """Return compact, role-scoped, plain-English activity bullets for real IST today OR demo_now date."""
+    real_today_ist = datetime.now(timezone.utc).astimezone(_IST).date()
+    demo_today_ist = get_demo_now(db).astimezone(_IST).date()
+    valid_dates = {real_today_ist, demo_today_ist, demo_today}
+
+    def _matches_today(dt: datetime | str | None) -> bool:
+        ist_d = _to_ist_date(dt)
+        return ist_d is not None and ist_d in valid_dates
+
+    actor_keys = {k for k in (user.id, user.name) if k}
+    bullets: list[str] = []
+
+    if user.role_type == "joiner":
+        events = (
+            db.query(ActivityEvent)
+            .filter(
+                ActivityEvent.employee_id == user.id,
+                ActivityEvent.actor_id.in_(list(actor_keys)),
+            )
+            .order_by(ActivityEvent.created_at.desc())
+            .limit(100)
+            .all()
+        )
+        completed_titles: list[str] = []
+        for ev in events:
+            if not _matches_today(ev.created_at):
+                continue
+            if ev.event_type == "task_completed":
+                completed_titles.append(_clean_task_completion_title(ev.title))
+            # Never include manual_note or negative_survey_escalated
+        if len(completed_titles) == 1:
+            bullets.append(f"- {completed_titles[0]}")
+        elif len(completed_titles) > 1:
+            bullets.append(
+                f"- Completed {_plural(len(completed_titles), 'onboarding task')}: "
+                + ", ".join(t.removeprefix("Completed ") for t in completed_titles[:4])
+            )
+
+        attempts = (
+            db.query(ComplianceQuizAttempt)
+            .filter_by(employee_id=user.id)
+            .order_by(ComplianceQuizAttempt.created_at.desc())
+            .limit(10)
+            .all()
+        )
+        for att in attempts:
+            if _matches_today(att.created_at):
+                if att.passed:
+                    bullets.append(
+                        f"- Passed the POSH & PII proof quiz ({att.score}/{att.total}) and unlocked sensitive access"
+                    )
+                else:
+                    bullets.append(
+                        f"- Attempted the POSH & PII proof quiz ({att.score}/{att.total}, not passed yet)"
+                    )
+
+        surveys = (
+            db.query(Survey)
+            .filter_by(employee_id=user.id)
+            .order_by(Survey.submitted_at.desc())
+            .limit(5)
+            .all()
+        )
+        for s in surveys:
+            if _matches_today(s.submitted_at):
+                bullets.append(f"- Submitted a {_survey_label(s.survey_type)} experience survey ({s.score}/5)")
+
+    elif user.role_type == "manager":
+        allowed_reports = report_ids or set()
+        emp_names = {e.id: e.name for e in db.query(Employee).all()}
+        logs = (
+            db.query(AuditLog)
+            .filter(AuditLog.actor_id.in_(list(actor_keys)))
+            .order_by(AuditLog.created_at.desc())
+            .limit(200)
+            .all()
+        )
+        allowed_actions = {
+            "task_updated",
+            "ai_review_generated",
+            "ai_review_updated",
+            "notion_brief_synced",
+            "joiner_nudge_drafted",
+            "joiner_nudge_updated",
+            "ai_digest_generated",
+            "ai_digest_updated",
+        }
+        today_logs = [
+            log for log in logs
+            if log.action in allowed_actions and _matches_today(log.created_at)
+        ]
+        bullets.extend(_summarize_audit_logs_human(today_logs, emp_names))
+
+        if allowed_reports:
+            ev_rows = (
+                db.query(ActivityEvent)
+                .filter(
+                    ActivityEvent.employee_id.in_(list(allowed_reports)),
+                    ActivityEvent.event_type == "task_completed",
+                    ~ActivityEvent.actor_id.in_(list(actor_keys)),
+                )
+                .order_by(ActivityEvent.created_at.desc())
+                .limit(50)
+                .all()
+            )
+            rep_done: dict[str, int] = {}
+            for ev in ev_rows:
+                if _matches_today(ev.created_at):
+                    r_name = emp_names.get(ev.employee_id, "Direct report")
+                    rep_done[r_name] = rep_done.get(r_name, 0) + 1
+            for r_name, cnt in rep_done.items():
+                bullets.append(f"- {r_name} completed {_plural(cnt, 'onboarding task')}")
+
+            survey_rows = (
+                db.query(Survey)
+                .filter(Survey.employee_id.in_(list(allowed_reports)))
+                .order_by(Survey.submitted_at.desc())
+                .limit(10)
+                .all()
+            )
+            for s in survey_rows:
+                if _matches_today(s.submitted_at):
+                    r_name = emp_names.get(s.employee_id, "Direct report")
+                    if s.score <= 2:
+                        bullets.append(
+                            f"- {r_name} submitted a {_survey_label(s.survey_type)} survey (under confidential HR review)"
+                        )
+                    else:
+                        bullets.append(
+                            f"- {r_name} submitted a {_survey_label(s.survey_type)} survey ({s.score}/5)"
+                        )
+
+    else:
+        # HR scope: HR actions matching actor_id/actor_name or actor_role='hr' (zero raw negative survey text)
+        emp_names = {e.id: e.name for e in db.query(Employee).all()}
+        logs = (
+            db.query(AuditLog)
+            .filter((AuditLog.actor_role == "hr") | (AuditLog.actor_id.in_(list(actor_keys))))
+            .order_by(AuditLog.created_at.desc())
+            .limit(200)
+            .all()
+        )
+        hr_actions = {
+            "action_approved_and_sent",
+            "action_dismissed",
+            "action_send_failed",
+            "overdue_sweep_run",
+            "overdue_escalated_to_hr",
+            "posh_quiz_draft_generated",
+            "posh_quiz_approved",
+            "joiner_created",
+            "policy_pdf_added",
+            "policy_pdf_updated",
+            "task_updated",
+            "ai_review_generated",
+            "ai_review_updated",
+            "ai_digest_generated",
+            "ai_digest_updated",
+            "notion_brief_synced",
+            "joiner_nudge_drafted",
+            "joiner_nudge_updated",
+            "demo_clock_advanced",
+            "demo_clock_reset",
+        }
+        today_logs = [
+            log for log in logs
+            if log.action in hr_actions and _matches_today(log.created_at)
+        ]
+        bullets.extend(_summarize_audit_logs_human(today_logs, emp_names))
+
+    if not bullets:
+        return ["TODAY'S ACTIVITY:", "No recorded actions yet today."]
+    return ["TODAY'S ACTIVITY:", *bullets[:8]]
+
+
 def build_copilot_live_context(user: Employee, db: Session) -> str:
     """Build a compact, deterministic, RBAC-scoped LIVE ONBOARDING SNAPSHOT for Copilot.
 
@@ -739,6 +1093,7 @@ def build_copilot_live_context(user: Employee, db: Session) -> str:
             lines.append(f"Blocked tasks: {bl_txt}")
         else:
             lines.append("Blocked tasks: None")
+        lines.extend(_build_todays_activity(user, db, demo_today))
         return "\n".join(lines)
 
     if user.role_type == "manager":
@@ -783,6 +1138,7 @@ def build_copilot_live_context(user: Employee, db: Session) -> str:
         lines.append(
             "Your overdue root-cause manager tasks: " + ("; ".join(mgr_root_overdue[:6]) or "None")
         )
+        lines.extend(_build_todays_activity(user, db, demo_today, report_ids={r.id for r in reports}))
         return "\n".join(lines)
 
     # HR scope: org-wide summary + 1-line per joiner (no verbatim negative survey comments)
@@ -843,6 +1199,7 @@ def build_copilot_live_context(user: Employee, db: Session) -> str:
             f"LOCKED: {locked_count} | Pending Action Queue: {pending_queue} | Overdue HR Tasks: {overdue_hr_tasks}",
             f"Process Debt (2+ joiners): {debt_txt}",
             *joiner_lines,
+            *_build_todays_activity(user, db, demo_today),
         ]
     )
 
@@ -979,6 +1336,15 @@ def copilot_qa(
     def _fallback_answer(_prompt: str) -> str:
         top = hits[0] if hits else None
         q_lower = question.lower()
+        if "today" in q_lower or "did i do" in q_lower:
+            marker = "TODAY'S ACTIVITY:"
+            idx = live_snapshot.find(marker)
+            if idx >= 0:
+                section = live_snapshot[idx:].strip()
+                if "No recorded actions yet today." in section:
+                    return "You don't have any recorded actions yet today."
+                bullets_only = section.removeprefix(marker).strip()
+                return f"Here's what you got done today:\n{bullets_only}"
         if any(k in q_lower for k in ("attention", "blocked", "finish next", "status", "action plan", "pending hr", "approvals", "overdue", "week")):
             base = live_snapshot
             if top:
@@ -994,10 +1360,12 @@ def copilot_qa(
         system_prompt=(
             "You are Rampway Copilot, AceVector's concise 90-day onboarding assistant. "
             "Answer strictly using the LIVE ONBOARDING SNAPSHOT, policy context, and UI Navigation Guide below. "
+            "If asked 'What did I do today?', respond with a friendly, crisp 3-6 bullet plain-English summary using ONLY TODAY'S ACTIVITY "
+            "(no raw snake_case event codes, no database IDs, no JSON). "
             "For questions about live status, blockers, who needs attention, or next actions, ground every name, count, and status in the snapshot. "
             "Never expose confidential negative survey scores or comments to managers. "
             "If asked about a detail missing from context, never guess—direct the user to the exact Rampway view below. "
-            "Cite source filenames inline when referencing policies. Keep answers concise and plain text only (no markdown like **bold**).\n\n"
+            "Cite source filenames inline when referencing policies. Write plain text only (no markdown like **bold**).\n\n"
             f"{_UI_NAV_GUIDE}"
         ),
         user_prompt=(
