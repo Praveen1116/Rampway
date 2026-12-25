@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
-import { AlertTriangle, Bell, MessageSquare, X } from "lucide-react";
-import { api } from "../api";
-import type { Dashboard, Employee } from "../types";
+import { AlertTriangle, Bell, Check, MessageSquare, X } from "lucide-react";
+import { ApiError, api } from "../api";
+import type { Dashboard, Employee, ToastMessage } from "../types";
 import { formatLabel } from "../utils/format";
 import {
   type DueItem,
@@ -17,6 +17,8 @@ interface DueNotificationsProps {
   onOpenCopilot: () => void;
   onPlanWithCopilot: (promptText: string) => void;
   onOpenActionQueue: () => void;
+  onDataChanged?: () => void;
+  onToast?: (kind: ToastMessage["kind"], text: string) => void;
 }
 
 export function DueNotifications({
@@ -27,11 +29,15 @@ export function DueNotifications({
   onOpenCopilot,
   onPlanWithCopilot,
   onOpenActionQueue,
+  onDataChanged,
+  onToast,
 }: DueNotificationsProps) {
   const [open, setOpen] = useState(false);
   const [items, setItems] = useState<DueItem[]>([]);
   const [hasComplianceLock, setHasComplianceLock] = useState(false);
   const [pendingApprovals, setPendingApprovals] = useState(0);
+  const [busyTaskId, setBusyTaskId] = useState<number | null>(null);
+  const [popoverError, setPopoverError] = useState<string | null>(null);
   const containerRef = useRef<HTMLDivElement>(null);
 
   // Close popover on outside click / Escape
@@ -56,7 +62,25 @@ export function DueNotifications({
   // Close popover when switching demo users
   useEffect(() => {
     setOpen(false);
+    setPopoverError(null);
   }, [currentUser?.id]);
+
+  const handleMarkDone = async (item: DueItem) => {
+    if (!currentUser || !item.taskId) return;
+    setBusyTaskId(item.taskId);
+    setPopoverError(null);
+    try {
+      await api.patchTask(item.taskId, { status: "completed" }, currentUser.id);
+      onToast?.("success", `Marked "${item.title}" completed`);
+      onDataChanged?.();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to complete task";
+      setPopoverError(msg);
+      onToast?.("danger", msg);
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
 
   // Fetch strictly read-only deterministic data (zero LLM/AI calls)
   useEffect(() => {
@@ -194,6 +218,19 @@ export function DueNotifications({
             </div>
 
             <div className="max-h-72 overflow-y-auto px-4 py-2">
+              {popoverError && (
+                <div className="mb-2 flex items-start justify-between gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3 py-2 text-[11.5px] font-medium text-[#991B1B]">
+                  <span>{popoverError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setPopoverError(null)}
+                    aria-label="Dismiss error"
+                    className="shrink-0 text-[#991B1B]"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </div>
+              )}
               {items.length === 0 ? (
                 <p className="py-5 text-center text-[12.5px] text-[#78716C]">
                   All caught up on your action items.
@@ -216,7 +253,23 @@ export function DueNotifications({
                           {item.badge}
                         </span>
                       </div>
-                      <p className="text-[11.5px] text-[#78716C] rw-tabular">{item.subtitle}</p>
+                      <div className="flex items-center justify-between gap-2">
+                        <p className="text-[11.5px] text-[#78716C] rw-tabular">{item.subtitle}</p>
+                        {(currentUser.role_type === "hr" || currentUser.role_type === "manager") &&
+                          item.kind === "task" &&
+                          item.taskId !== undefined &&
+                          item.badge !== "Compliance Lock" && (
+                            <button
+                              type="button"
+                              disabled={busyTaskId === item.taskId}
+                              onClick={() => handleMarkDone(item)}
+                              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[#E7E5E4] bg-[#FFFFFF] px-2 py-0.5 text-[11px] font-medium text-[#1C1917] hover:bg-[#FAFAF9]"
+                            >
+                              <Check className="h-3 w-3" />
+                              {busyTaskId === item.taskId ? "Saving…" : "Mark Done"}
+                            </button>
+                          )}
+                      </div>
                     </li>
                   ))}
                 </ul>

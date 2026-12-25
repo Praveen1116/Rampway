@@ -1,5 +1,5 @@
 import { MessageSquare, Shield } from "lucide-react";
-import type { Employee } from "../types";
+import type { Employee, ToastMessage } from "../types";
 import { DueNotifications } from "./DueNotifications";
 
 interface TopBarProps {
@@ -12,6 +12,8 @@ interface TopBarProps {
   onOpenCopilot: () => void;
   onPlanWithCopilot: (promptText: string) => void;
   onOpenActionQueue: () => void;
+  onDataChanged?: () => void;
+  onToast?: (kind: ToastMessage["kind"], text: string) => void;
 }
 
 const ROLE_LABELS: Record<string, string> = {
@@ -30,6 +32,8 @@ export function TopBar({
   onOpenCopilot,
   onPlanWithCopilot,
   onOpenActionQueue,
+  onDataChanged,
+  onToast,
 }: TopBarProps) {
   const hrUsers = demoUsers.filter((u) => u.role_type === "hr");
   const managerUsers = demoUsers.filter((u) => u.role_type === "manager");
@@ -102,6 +106,8 @@ export function TopBar({
             onOpenCopilot={onOpenCopilot}
             onPlanWithCopilot={onPlanWithCopilot}
             onOpenActionQueue={onOpenActionQueue}
+            onDataChanged={onDataChanged}
+            onToast={onToast}
           />
 
           <button type="button" onClick={onOpenCopilot} className="rw-btn-ghost">

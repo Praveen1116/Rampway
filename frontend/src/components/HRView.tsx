@@ -35,11 +35,12 @@ import type {
   ActionQueueItem,
   AuditLog,
   BundledDigest,
+  Dashboard,
   DemoClock,
   DraftRoleTask,
   Employee,
-  HRPoshQuizResponse,
   HROverview,
+  HRPoshQuizResponse,
   MCPConnector,
   MCPToolsResponse,
   NotionSyncResult,
@@ -49,6 +50,7 @@ import type {
   OwnerType,
   QuizQuestion,
   SweepSummary,
+  TaskStatus,
   ToastMessage,
 } from "../types";
 
@@ -57,6 +59,7 @@ interface HRViewProps {
   onToast: (kind: ToastMessage["kind"], text: string) => void;
   onDataChanged: () => void;
   onUsersChanged?: () => void;
+  refreshTick?: number;
   tabRequest?: { tab: "queue"; seq: number } | null;
 }
 
@@ -217,7 +220,7 @@ const ROLE_PRESETS: Record<string, RolePreset> = {
   },
 };
 
-export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, tabRequest }: HRViewProps) {
+export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, refreshTick, tabRequest }: HRViewProps) {
   const [tab, setTab] = useState<HRTab>("overview");
   const [overview, setOverview] = useState<HROverview | null>(null);
   const [queue, setQueue] = useState<ActionQueueItem[]>([]);
@@ -256,6 +259,13 @@ export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, ta
   const [njDraftTasks, setNjDraftTasks] = useState<Array<DraftRoleTask & { included: boolean }>>([]);
   const [njBusy, setNjBusy] = useState<"draft" | "create" | null>(null);
   const [njError, setNjError] = useState<string | null>(null);
+
+  // Joiner task management drawer/modal state
+  const [selectedJoiner, setSelectedJoiner] = useState<Dashboard | null>(null);
+  const [joinerModalLoading, setJoinerModalLoading] = useState(false);
+  const [joinerStatusDrafts, setJoinerStatusDrafts] = useState<Record<number, TaskStatus>>({});
+  const [savingJoinerTaskId, setSavingJoinerTaskId] = useState<number | null>(null);
+  const [joinerTaskError, setJoinerTaskError] = useState<string | null>(null);
 
   const [activeReview, setActiveReview] = useState<AIReview | null>(null);
   const [activeDigest, setActiveDigest] = useState<BundledDigest | null>(null);
@@ -335,7 +345,47 @@ export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, ta
 
   useEffect(() => {
     void loadAll();
-  }, [currentUser.id]);
+  }, [currentUser.id, refreshTick]);
+
+  const openJoinerTaskModal = async (empId: string) => {
+    setJoinerModalLoading(true);
+    setJoinerTaskError(null);
+    setJoinerStatusDrafts({});
+    try {
+      const dash = await api.getDashboard(empId, currentUser.id);
+      setSelectedJoiner(dash);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to load joiner tasks";
+      onToast("danger", msg);
+    } finally {
+      setJoinerModalLoading(false);
+    }
+  };
+
+  const handleSaveJoinerTask = async (taskId: number, currentStatus: TaskStatus, title: string) => {
+    const nextStatus = joinerStatusDrafts[taskId] ?? currentStatus;
+    setSavingJoinerTaskId(taskId);
+    setJoinerTaskError(null);
+    try {
+      const updated = await api.patchTask(taskId, { status: nextStatus }, currentUser.id);
+      setSelectedJoiner(updated);
+      setJoinerStatusDrafts((prev) => {
+        const copy = { ...prev };
+        delete copy[taskId];
+        return copy;
+      });
+      await loadAll();
+      onDataChanged();
+      onToast("success", `Updated "${title}" to ${nextStatus.replace("_", " ")}`);
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to update task";
+      setJoinerTaskError(msg);
+      setJoinerStatusDrafts((prev) => ({ ...prev, [taskId]: currentStatus }));
+      onToast("danger", msg);
+    } finally {
+      setSavingJoinerTaskId(null);
+    }
+  };
 
   useEffect(() => {
     if (tabRequest?.tab) {
@@ -1044,9 +1094,15 @@ export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, ta
                   {overview.joiners.map((j) => {
                     const locked = j.metrics.sensitive_access_status === "LOCKED";
                     return (
-                      <tr key={j.employee.id} className="hover:bg-[#FAFAF9]/60">
+                      <tr
+                        key={j.employee.id}
+                        onClick={() => openJoinerTaskModal(j.employee.id)}
+                        className="cursor-pointer hover:bg-[#FAFAF9]"
+                      >
                         <td className="px-6 py-3.5">
-                          <div className="font-medium text-[#1C1917]">{j.employee.name}</div>
+                          <div className="font-medium text-[#1C1917] underline-offset-2 hover:underline">
+                            {j.employee.name}
+                          </div>
                           <div className="text-[12px] text-[#78716C]">
                             {j.employee.designation} · {j.employee.department}
                           </div>
@@ -1082,7 +1138,7 @@ export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, ta
                             {j.metrics.sensitive_access_status}
                           </span>
                         </td>
-                        <td className="px-6 py-3.5 text-right">
+                        <td className="px-6 py-3.5 text-right" onClick={(e) => e.stopPropagation()}>
                           <div className="inline-flex items-center gap-2">
                             <button
                               type="button"
@@ -2122,6 +2178,171 @@ export function HRView({ currentUser, onToast, onDataChanged, onUsersChanged, ta
             </button>
           </form>
         </section>
+      )}
+
+      {/* Centered Joiner Task Modal (HR Overview row click) */}
+      {(joinerModalLoading || selectedJoiner) && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/35 p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Manage Joiner Tasks"
+        >
+          <div className="flex max-h-[85vh] w-full max-w-2xl flex-col rounded-xl border border-[#E7E5E4] bg-[#FFFFFF]">
+            <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">
+                  {selectedJoiner ? `${selectedJoiner.employee.name} — Tasks` : "Loading tasks…"}
+                </h2>
+                {selectedJoiner && (
+                  <p className="text-[12px] text-[#78716C] rw-tabular">
+                    {selectedJoiner.employee.designation} · {selectedJoiner.employee.entity} · J{" "}
+                    {selectedJoiner.metrics.joiner_output_pct}% / C{" "}
+                    {selectedJoiner.metrics.company_delivery_pct}% · Access{" "}
+                    {selectedJoiner.metrics.sensitive_access_status}
+                  </p>
+                )}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedJoiner(null);
+                  setJoinerTaskError(null);
+                }}
+                className="rw-btn-ghost p-1.5"
+                aria-label="Close modal"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-6 space-y-5">
+              {joinerTaskError && (
+                <div className="flex items-start justify-between gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] font-medium text-[#991B1B]">
+                  <span>{joinerTaskError}</span>
+                  <button
+                    type="button"
+                    onClick={() => setJoinerTaskError(null)}
+                    className="shrink-0 text-[#991B1B]"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )}
+
+              {joinerModalLoading || !selectedJoiner ? (
+                <p className="text-[13px] text-[#78716C]">Loading joiner journey…</p>
+              ) : (() => {
+                const titleByKey = new Map(selectedJoiner.tasks.map((t) => [t.task_key, t.title]));
+                const phases: Array<{ key: Phase; label: string }> = [
+                  { key: "pre_joining", label: "Pre-Joining" },
+                  { key: "onboarding", label: "Day 1–30" },
+                  { key: "post_onboarding", label: "Day 30–90" },
+                ];
+                return phases.map((ph) => {
+                  const list = selectedJoiner.tasks.filter((t) => t.phase === ph.key);
+                  if (list.length === 0) return null;
+                  return (
+                    <div key={ph.key} className="space-y-2">
+                      <h3 className="text-[12px] font-semibold uppercase tracking-[0.04em] text-[#78716C]">
+                        {ph.label}
+                      </h3>
+                      <ul className="divide-y divide-[#E7E5E4] rounded-lg border border-[#E7E5E4]">
+                        {list.map((t) => {
+                          const isPosh = t.is_compliance || t.task_key === "posh_pii_training";
+                          const draftStatus = joinerStatusDrafts[t.id] ?? t.status;
+                          return (
+                            <li key={t.id} className="space-y-2 px-4 py-3">
+                              <div className="flex flex-wrap items-start justify-between gap-2">
+                                <div className="min-w-0 flex-1 space-y-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="text-[13px] font-medium text-[#1C1917]">
+                                      {t.title}
+                                    </span>
+                                    <span className="rw-badge">{formatLabel(t.owner_type)}</span>
+                                    {isPosh && (
+                                      <span className="rw-badge rw-badge-danger">POSH Lock</span>
+                                    )}
+                                    {t.overdue_days > 0 && t.status !== "completed" && (
+                                      <span className="rw-badge rw-badge-danger rw-tabular">
+                                        Overdue {t.overdue_days}d
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="text-[11.5px] text-[#78716C] rw-tabular">
+                                    Due {t.due_date}
+                                    {t.depends_on_key &&
+                                      ` · ${t.is_blocked ? "Blocked by" : "After"}: ${titleByKey.get(t.depends_on_key) ?? t.depends_on_key}`}
+                                  </div>
+                                </div>
+
+                                {isPosh ? (
+                                  <span
+                                    className={
+                                      t.status === "completed"
+                                        ? "rw-badge rw-badge-success shrink-0"
+                                        : "rw-badge shrink-0"
+                                    }
+                                  >
+                                    {t.status === "completed" ? "Completed · Verified" : "Quiz required"}
+                                  </span>
+                                ) : (
+                                  <div className="flex items-center gap-2 shrink-0">
+                                    <select
+                                      value={draftStatus}
+                                      disabled={savingJoinerTaskId === t.id}
+                                      onChange={(e) =>
+                                        setJoinerStatusDrafts((prev) => ({
+                                          ...prev,
+                                          [t.id]: e.target.value as TaskStatus,
+                                        }))
+                                      }
+                                      className="rw-input py-1 text-[12px]"
+                                    >
+                                      <option value="not_started">Not Started</option>
+                                      <option value="in_progress">In Progress</option>
+                                      <option
+                                        value="completed"
+                                        disabled={t.is_blocked && t.status !== "completed"}
+                                      >
+                                        Completed
+                                      </option>
+                                    </select>
+                                    <button
+                                      type="button"
+                                      disabled={savingJoinerTaskId === t.id}
+                                      onClick={() => handleSaveJoinerTask(t.id, t.status, t.title)}
+                                      className="rw-btn-ghost py-1 text-[12px]"
+                                    >
+                                      {savingJoinerTaskId === t.id ? "Saving…" : "Save Update"}
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+
+            <div className="flex justify-end border-t border-[#E7E5E4] px-6 py-3">
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedJoiner(null);
+                  setJoinerTaskError(null);
+                }}
+                className="rw-btn-ghost"
+              >
+                Close
+              </button>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Notion Sync Optional Note Modal */}

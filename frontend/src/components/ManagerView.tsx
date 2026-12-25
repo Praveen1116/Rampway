@@ -31,6 +31,7 @@ interface ManagerViewProps {
   onOpenCopilot: () => void;
   onPlanWithCopilot: (promptText: string) => void;
   onDataChanged: () => void;
+  refreshTick?: number;
 }
 
 const RISK_BADGE: Record<string, string> = {
@@ -46,6 +47,7 @@ export function ManagerView({
   onOpenCopilot,
   onPlanWithCopilot,
   onDataChanged,
+  refreshTick,
 }: ManagerViewProps) {
   const [reports, setReports] = useState<EmployeeSummary[]>([]);
   const [reportDashboards, setReportDashboards] = useState<Dashboard[]>([]);
@@ -120,6 +122,14 @@ export function ManagerView({
     setSelectedEmpId(null);
     void loadReports();
   }, [currentUser.id]);
+
+  useEffect(() => {
+    if (refreshTick === undefined || refreshTick === 0) return;
+    void loadReports();
+    if (selectedEmpId) {
+      void loadDetail(selectedEmpId);
+    }
+  }, [refreshTick]);
 
   useEffect(() => {
     setShowAllActivity(false);

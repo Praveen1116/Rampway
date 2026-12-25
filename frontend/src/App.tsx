@@ -122,6 +122,8 @@ export function App() {
         onOpenActionQueue={() => {
           setHrTabRequest({ tab: "queue", seq: Date.now() });
         }}
+        onDataChanged={bumpRefresh}
+        onToast={addToast}
       />
 
       <main className="mx-auto max-w-[1280px] px-6 py-8">
@@ -162,6 +164,7 @@ export function App() {
                 onOpenCopilot={openCopilotEmpty}
                 onPlanWithCopilot={openCopilotWithPlan}
                 onDataChanged={bumpRefresh}
+                refreshTick={refreshTick}
               />
             )}
             {currentUser.role_type === "hr" && (
@@ -170,6 +173,7 @@ export function App() {
                 onToast={addToast}
                 onDataChanged={bumpRefresh}
                 onUsersChanged={reloadDemoUsers}
+                refreshTick={refreshTick}
                 tabRequest={hrTabRequest}
               />
             )}

@@ -11,6 +11,7 @@ export interface FocusTaskItem {
 
 export interface DueItem {
   id: string;
+  taskId?: number;
   title: string;
   subtitle: string;
   badge: "Compliance Lock" | "Overdue" | "Pending Approval";
@@ -162,6 +163,7 @@ export function buildDueItems(params: {
         : `Due ${t.due_date}`;
       items.push({
         id: `task-${t.id}`,
+        taskId: t.id,
         title: t.title,
         subtitle: roleKey === "joiner" ? dueDetail : `${d.employee.name} · ${dueDetail}`,
         badge: isCompPending ? "Compliance Lock" : "Overdue",
