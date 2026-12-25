@@ -15,8 +15,8 @@ Most onboarding tools are either static checkbox trackers or chat wrappers aroun
 - **Exact 22 LaUnChpad tasks + 5 role-specific First Real Win tasks** across 3 phases (`pre_joining`, `onboarding` Day 1–30, `post_onboarding` Day 30–90) and 4 outcome pillars (*Understand*, *Connect*, *Build*, *Contribute*), linked by `depends_on_key` chains.
 - **Deterministic scoring engine (`backend/scoring.py`):** Computes `overall_progress_pct`, `joiner_output_pct`, `company_delivery_pct`, `health_score` (0–100) with explicit `risk_signals`, `critical_path_blockers`, `days_to_first_win`, `preflight_status` (`READY` / `AT_RISK`), `sensitive_access_status` (`LOCKED` until `POSH & PII Training` completes), `manager_load`, and `process_debt` (tasks delayed or active across 2+ joiners).
 - **Journey Builder (`POST /api/tasks/template`):** HR-only live form with `ROLE_PRESETS` for all 5 joiner designations plus `all`, supporting `is_compliance` and `is_first_win` flags. Auto-assigns new `employee_tasks` rows to matching joiners immediately.
-- **Parallel Multi-Agent AI Review (`backend/agents.py`):** Built on Microsoft Agent Framework (`agent-framework-core`) using `WorkflowBuilder` Fan-Out / Fan-In:
-  - 4 parallel specialist executors: `dependency_load_agent`, `compliance_agent`, `survey_signal_agent`, `policy_rag_agent`.
+- **Parallel Workflow AI Review (`backend/agents.py`):** Built on Microsoft Agent Framework (`agent-framework-core`) using `WorkflowBuilder` Fan-Out / Fan-In — 4 specialist executors (3 deterministic + 1 Hybrid RAG retriever) feeding 1 LLM synthesis agent:
+  - 4 parallel executors: `dependency_load_agent`, `compliance_agent`, `survey_signal_agent`, `policy_rag_agent`.
   - 1 fan-in executor: `synthesis_action_agent` (Groq structured JSON output + deterministic fallback + plain-text email sanitizer).
   - Agents **only analyze and draft** — every external email lands in `action_queue` (`pending_approval`) until HR explicitly approves.
   - **Bundled Manager Digest (`run_bundled_manager_digest`):** Zero-Spam Rule — combines all pending items across a manager's direct reports into a single draft email.
@@ -74,7 +74,7 @@ flowchart LR
 | Backend API | FastAPI, Uvicorn, Pydantic v2, python-dotenv | Typed REST API, CORS, RBAC dependency, OpenAPI schema |
 | Persistence | SQLAlchemy 2.x, SQLite (`backend/rampway.db`) | Shared relational state + append-only `audit_logs` |
 | Hybrid RAG | Qdrant (`qdrant-client`), FastEmbed, `pypdf` | Dense (`all-MiniLM-L6-v2`, 384-dim) + sparse (`Qdrant/bm25`, IDF) fused via RRF |
-| Multi-Agent | `agent-framework-core` (`WorkflowBuilder`) | Parallel Fan-Out / Fan-In executor graph |
+| Workflow Orchestration | `agent-framework-core` (`WorkflowBuilder`) | 4 parallel executors (3 deterministic + 1 Hybrid RAG) → 1 LLM synthesis |
 | LLM Gateway | `openai` SDK → Groq (`https://api.groq.com/openai/v1`) | `openai/gpt-oss-20b` (fast) / `openai/gpt-oss-120b` (smart) with strict JSON schema |
 | External Actions | `httpx`, stdlib `smtplib` (`backend/mcp_clients.py`) | Notion API (`2022-06-28`), Resend API / SMTP, connector registry |
 

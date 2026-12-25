@@ -1,4 +1,4 @@
-"""Parallel Fan-Out / Fan-In multi-agent onboarding review pipeline.
+"""Parallel Fan-Out / Fan-In onboarding review workflow (4 executors -> 1 LLM).
 
 Uses Microsoft Agent Framework (agent-framework-core) WorkflowBuilder with:
   Dispatcher -> [dependency_load_agent, compliance_agent, survey_signal_agent, policy_rag_agent]
@@ -785,5 +785,5 @@ if __name__ == "__main__":
         print(f"  subject: {digest['draft_email']['subject']}")
         print(f"  covered: {digest['bundled_employee_names']} (latency={digest['latency_ms']}ms)")
 
-    print("\nALL MULTI-AGENT CHECKS PASSED")
+    print("\nALL PARALLEL WORKFLOW CHECKS PASSED")
 

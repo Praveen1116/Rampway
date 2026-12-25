@@ -489,7 +489,7 @@ export function ManagerView({
 
             <div className="space-y-2">
               <h3 className="text-[12px] font-semibold uppercase tracking-[0.04em] text-[#78716C]">
-                Parallel Agent Trace
+                Parallel Workflow Trace (4 Executors → 1 LLM)
               </h3>
               <ul className="divide-y divide-[#E7E5E4] rounded-lg border border-[#E7E5E4]">
                 {review.agent_trace.map((step) => (
