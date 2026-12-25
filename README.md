@@ -183,7 +183,23 @@ Placeholders in `.env.example`:
 - `EMAIL_PROVIDER` (`resend` or `smtp`), `EMAIL_API_KEY`, `DEMO_EMAIL_FROM`, `DEMO_EMAIL_OVERRIDE`
 - `DEMO_MODE` (`true`), `SQLITE_PATH` (`./backend/rampway.db`)
 
-### Start Commands
+### One-Command Docker Setup
+
+Run the full stack (`qdrant` on host port `6334`, `backend` on `8000`, `frontend` on `3000` behind nginx `/api/` proxy) with a single command (ensure `.env` exists — copy from `.env.example` if needed):
+
+```bash
+docker compose up --build
+```
+
+Open `http://localhost:3000`. SQLite data (`rampway_data`), Qdrant storage (`qdrant_data`), and FastEmbed model cache (`fastembed_cache`) persist in named Docker volumes across restarts.
+
+To reset to a fresh demo state:
+
+```bash
+docker compose down -v && docker compose up --build
+```
+
+### Start Commands (Manual Local Dev)
 
 1. **Optional — Start Qdrant server (recommended when invoking MCP `search_policy_docs` alongside FastAPI):**
    ```bash
