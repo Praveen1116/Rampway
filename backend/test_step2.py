@@ -75,25 +75,34 @@ def run() -> None:
             f"blockers={[b['task_key'] for b in m['critical_path_blockers']]}"
         )
 
-        # 6. Task update -> auto activity_event + audit_log + live dashboard update
+        # 6. Manual bypass of POSH & PII blocked with 409; non-compliance task PATCH updates normally
+        posh_task = next(t for t in sneha["tasks"] if t["task_key"] == "posh_pii_training")
+        bypass_res = client.patch(
+            f"/api/tasks/{posh_task['id']}",
+            headers={"x-demo-user-id": "hr_ananya"},
+            json={"status": "completed", "feedback_note": "Attempt manual bypass"},
+        )
+        assert bypass_res.status_code == 409, f"Expected 409 manual bypass block, got {bypass_res.status_code}"
+
         with SessionLocal() as db:
             ev_before = db.query(ActivityEvent).count()
             al_before = db.query(AuditLog).count()
 
-        posh_task = next(t for t in sneha["tasks"] if t["task_key"] == "posh_pii_training")
+        other_task = next(
+            t for t in sneha["tasks"]
+            if t["task_key"] != "posh_pii_training" and not t["is_compliance"] and not t["is_blocked"] and t["status"] != "completed"
+        )
         patch_res = client.patch(
-            f"/api/tasks/{posh_task['id']}",
+            f"/api/tasks/{other_task['id']}",
             headers={"x-demo-user-id": "hr_ananya"},
-            json={"status": "completed", "feedback_note": "Verified quiz completion"},
+            json={"status": "in_progress", "feedback_note": "Checked progress"},
         )
         assert patch_res.status_code == 200
-        updated_sneha = patch_res.json()
-        assert updated_sneha["metrics"]["sensitive_access_status"] == "UNLOCKED"
 
         with SessionLocal() as db:
             assert db.query(ActivityEvent).count() == ev_before + 1
             assert db.query(AuditLog).count() == al_before + 1
-        print("[PASS] PATCH /api/tasks/{id} unlocked Sneha and appended activity_event + audit_log")
+        print("[PASS] POSH manual bypass blocked (409) and PATCH /api/tasks/{id} appended activity_event + audit_log")
 
         # 7. Survey submit
         s_res = client.post(

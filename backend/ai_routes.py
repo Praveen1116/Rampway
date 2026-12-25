@@ -24,7 +24,7 @@ from backend.demo_clock import (
     get_demo_today,
     set_demo_offset_days,
 )
-from backend.llm import call_groq_text
+from backend.llm import call_groq_structured, call_groq_text
 from backend.mcp_clients import (
     get_mcp_registry_status,
     list_mcp_tools,
@@ -34,6 +34,8 @@ from backend.mcp_clients import (
 from backend.models import (
     ActionQueueItem,
     ActivityEvent,
+    ComplianceQuiz,
+    ComplianceQuizAttempt,
     Employee,
     EmployeeTask,
     Survey,
@@ -1630,4 +1632,585 @@ def hr_run_overdue_sweep(
 ) -> dict[str, Any]:
     _require_hr(user)
     return run_overdue_sweep(db, user)
+
+
+# ---------------------------------------------------------------------------
+# HR-Owned POSH & PII Proof Quiz (deterministic grading, zero manual bypass)
+# ---------------------------------------------------------------------------
+
+_POSH_QUIZ_PASS_THRESHOLD = 3
+
+_POSH_QUIZ_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string"},
+                    "type": {"type": "string", "enum": ["mcq", "short_exact"]},
+                    "prompt": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}},
+                    "correct_index": {"type": "integer"},
+                    "accepted_answers": {"type": "array", "items": {"type": "string"}},
+                    "explanation": {"type": "string"},
+                },
+                "required": [
+                    "id",
+                    "type",
+                    "prompt",
+                    "options",
+                    "correct_index",
+                    "accepted_answers",
+                    "explanation",
+                ],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["questions"],
+    "additionalProperties": False,
+}
+
+_FALLBACK_POSH_QUESTIONS: list[dict[str, Any]] = [
+    {
+        "id": "q1",
+        "type": "mcq",
+        "prompt": "When is POSH & PII awareness training mandatory for new joiners?",
+        "options": [
+            "Within Week 1 of joining",
+            "Before the Day-90 review",
+            "Only after probation ends",
+            "Optional for engineering roles",
+        ],
+        "correct_index": 0,
+        "explanation": "POSH & PII training is mandatory during Week 1 of onboarding.",
+    },
+    {
+        "id": "q2",
+        "type": "mcq",
+        "prompt": "What happens to sensitive system access while POSH & PII training is incomplete?",
+        "options": [
+            "Access is granted immediately with a reminder",
+            "Sensitive access remains locked until completion",
+            "Access is delegated to the hiring manager",
+            "Only email access is suspended",
+        ],
+        "correct_index": 1,
+        "explanation": "Sensitive-access permissions remain locked until POSH & PII training is verified complete.",
+    },
+    {
+        "id": "q3",
+        "type": "mcq",
+        "prompt": "Which PII handling rule follows AceVector's policy?",
+        "options": [
+            "Share customer exports on personal messaging apps for speed",
+            "Grant broad admin access to all new joiners on Day 1",
+            "Follow least privilege and use only approved company channels",
+            "Store Aadhaar numbers in public team docs",
+        ],
+        "correct_index": 2,
+        "explanation": "Employees must follow least privilege and share PII only through approved channels.",
+    },
+    {
+        "id": "q4",
+        "type": "short_exact",
+        "prompt": "Which body handles confidential POSH complaints? (short name or full name)",
+        "accepted_answers": ["ic", "internal committee"],
+        "explanation": "Formal POSH complaints are handled confidentially by the Internal Committee (IC).",
+    },
+]
+
+
+def _find_active_posh_policy_source() -> str:
+    try:
+        docs = list_indexed_policies()
+        for d in docs:
+            name = str(d.get("source_file") or "")
+            if "posh" in name.lower():
+                return name
+    except Exception:
+        pass
+    return "02_posh_and_pii_policy.pdf"
+
+
+def _normalize_short_answer(value: str) -> str:
+    text = (value or "").lower()
+    text = re.sub(r"[^\w\s]", "", text)
+    return " ".join(text.split())
+
+
+def _validate_quiz_questions(raw_questions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Validate strictly 4 questions: 3 MCQs + 1 short_exact."""
+    if not isinstance(raw_questions, list) or len(raw_questions) != 4:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="Quiz must contain exactly 4 questions (3 MCQs + 1 short-answer).",
+        )
+
+    cleaned: list[dict[str, Any]] = []
+    mcq_count = 0
+    short_count = 0
+    seen_ids: set[str] = set()
+
+    for idx, q in enumerate(raw_questions, start=1):
+        if not isinstance(q, dict):
+            raise HTTPException(status_code=400, detail=f"Question {idx} must be an object.")
+        qid = str(q.get("id") or f"q{idx}").strip()
+        if not qid or qid in seen_ids:
+            qid = f"q{idx}"
+        seen_ids.add(qid)
+
+        qtype = str(q.get("type") or "").strip()
+        prompt = str(q.get("prompt") or "").strip()
+        explanation = str(q.get("explanation") or "").strip() or "Refer to the active POSH & PII policy."
+        if not prompt:
+            raise HTTPException(status_code=400, detail=f"Question {qid} prompt cannot be empty.")
+
+        if qtype == "mcq":
+            options = [str(o).strip() for o in (q.get("options") or []) if str(o).strip()]
+            if len(options) != 4:
+                raise HTTPException(status_code=400, detail=f"MCQ {qid} must have exactly 4 non-empty options.")
+            try:
+                cidx = int(q.get("correct_index"))
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=400, detail=f"MCQ {qid} requires an integer correct_index.")
+            if cidx < 0 or cidx >= len(options):
+                raise HTTPException(status_code=400, detail=f"MCQ {qid} correct_index must be between 0 and 3.")
+            mcq_count += 1
+            cleaned.append(
+                {
+                    "id": qid,
+                    "type": "mcq",
+                    "prompt": prompt,
+                    "options": options,
+                    "correct_index": cidx,
+                    "explanation": explanation,
+                }
+            )
+        elif qtype == "short_exact":
+            raw_acc = q.get("accepted_answers") or []
+            accepted = [str(a).strip() for a in raw_acc if str(a).strip()]
+            if not accepted:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Short-answer question {qid} requires at least one accepted answer.",
+                )
+            short_count += 1
+            cleaned.append(
+                {
+                    "id": qid,
+                    "type": "short_exact",
+                    "prompt": prompt,
+                    "accepted_answers": accepted,
+                    "explanation": explanation,
+                }
+            )
+        else:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Question {qid} has invalid type '{qtype}'. Expected 'mcq' or 'short_exact'.",
+            )
+
+    if mcq_count != 3 or short_count != 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Quiz must contain exactly 3 'mcq' questions and 1 'short_exact' question.",
+        )
+    return cleaned
+
+
+def _serialize_quiz(quiz: ComplianceQuiz, include_answers: bool = True) -> dict[str, Any]:
+    try:
+        questions = json.loads(quiz.questions_json or "[]")
+    except json.JSONDecodeError:
+        questions = []
+
+    if not include_answers:
+        safe_qs: list[dict[str, Any]] = []
+        for q in questions:
+            item = {
+                "id": q["id"],
+                "type": q["type"],
+                "prompt": q["prompt"],
+            }
+            if q["type"] == "mcq":
+                item["options"] = q.get("options", [])
+            safe_qs.append(item)
+        questions = safe_qs
+
+    return {
+        "id": quiz.id,
+        "policy_source": quiz.policy_source,
+        "title": quiz.title,
+        "pass_threshold": quiz.pass_threshold,
+        "status": quiz.status,
+        "created_by": quiz.created_by,
+        "approved_by": quiz.approved_by,
+        "created_at": quiz.created_at.isoformat() if quiz.created_at else None,
+        "approved_at": quiz.approved_at.isoformat() if quiz.approved_at else None,
+        "questions": questions,
+    }
+
+
+class QuizApproveRequest(BaseModel):
+    questions: Optional[list[dict[str, Any]]] = None
+
+
+class QuizSubmitRequest(BaseModel):
+    quiz_id: int
+    answers: dict[str, Any] = Field(default_factory=dict)
+
+
+@ai_router.get("/hr/posh-quiz")
+def hr_get_posh_quiz(
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    policy_source = _find_active_posh_policy_source()
+    draft = (
+        db.query(ComplianceQuiz)
+        .filter_by(status="draft")
+        .order_by(ComplianceQuiz.id.desc())
+        .first()
+    )
+    active = (
+        db.query(ComplianceQuiz)
+        .filter_by(status="active")
+        .order_by(ComplianceQuiz.id.desc())
+        .first()
+    )
+    attempts = db.query(ComplianceQuizAttempt).all()
+    passed_count = sum(1 for a in attempts if a.passed)
+    failed_count = sum(1 for a in attempts if not a.passed)
+
+    return {
+        "policy_source": policy_source,
+        "draft": _serialize_quiz(draft, include_answers=True) if draft else None,
+        "active": _serialize_quiz(active, include_answers=True) if active else None,
+        "stats": {
+            "passed": passed_count,
+            "failed": failed_count,
+            "total_attempts": len(attempts),
+        },
+    }
+
+
+@ai_router.post("/hr/posh-quiz/generate")
+def hr_generate_posh_quiz(
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    policy_source = _find_active_posh_policy_source()
+    hits = hybrid_search(
+        "POSH Week-1 mandate sensitive access lock PII least privilege approved channels Internal Committee IC",
+        limit=4,
+        source_file=policy_source,
+    )
+    context = "\n".join(
+        f"[{h['source_file']} p.{h['page']}] {h['text']}" for h in hits
+    ) or "Standard AceVector Week-1 POSH & PII policy."
+
+    llm_res = call_groq_structured(
+        system_prompt=(
+            "Create a concise 4-question POSH & PII proof quiz strictly grounded in the policy text provided. "
+            "Return EXACTLY 3 questions with type='mcq' (4 distinct options each, correct_index 0..3, accepted_answers=[]) "
+            "and 1 final question (id='q4') with type='short_exact' (options=[], correct_index=0, accepted_answers like ['ic', 'internal committee']). "
+            "Keep prompts factual and unambiguous."
+        ),
+        user_prompt=f"Active policy ({policy_source}):\n{context}",
+        json_schema=_POSH_QUIZ_SCHEMA,
+        schema_name="posh_proof_quiz",
+        model_tier="fast",
+        fallback_fn=lambda _p: {"questions": _FALLBACK_POSH_QUESTIONS},
+    )
+
+    candidate_qs = (llm_res["data"] or {}).get("questions") if isinstance(llm_res["data"], dict) else None
+    mode = llm_res["mode"]
+    try:
+        questions = _validate_quiz_questions(candidate_qs or [])
+    except HTTPException:
+        # Guarantee HR always gets a valid editable draft even if LLM drifts on schema counts
+        questions = _FALLBACK_POSH_QUESTIONS
+        mode = "offline_fallback"
+
+    # Archive any stale draft so there is cleanly 1 active draft ready for review
+    for old_draft in db.query(ComplianceQuiz).filter_by(status="draft").all():
+        old_draft.status = "archived"
+
+    quiz = ComplianceQuiz(
+        policy_source=policy_source,
+        title="POSH & PII Compliance Proof Quiz",
+        questions_json=json.dumps(questions),
+        pass_threshold=_POSH_QUIZ_PASS_THRESHOLD,
+        status="draft",
+        created_by=user.id,
+        created_at=utcnow(),
+    )
+    db.add(quiz)
+    db.flush()
+
+    _append_audit(
+        db,
+        actor=user,
+        action="posh_quiz_draft_generated",
+        target_type="compliance_quiz",
+        target_id=str(quiz.id),
+        pii_masked=True,
+        details={"policy_source": policy_source, "mode": mode, "question_count": len(questions)},
+    )
+    db.commit()
+    db.refresh(quiz)
+    return {"quiz": _serialize_quiz(quiz, include_answers=True), "mode": mode}
+
+
+@ai_router.post("/hr/posh-quiz/{quiz_id}/approve")
+def hr_approve_posh_quiz(
+    quiz_id: int,
+    body: Optional[QuizApproveRequest] = Body(default=None),
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    _require_hr(user)
+    quiz = db.get(ComplianceQuiz, quiz_id)
+    if quiz is None:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Quiz not found")
+
+    if body and body.questions is not None:
+        validated = _validate_quiz_questions(body.questions)
+        quiz.questions_json = json.dumps(validated)
+    else:
+        existing_qs = json.loads(quiz.questions_json or "[]")
+        _validate_quiz_questions(existing_qs)
+
+    for prev in db.query(ComplianceQuiz).filter(ComplianceQuiz.status == "active", ComplianceQuiz.id != quiz.id).all():
+        prev.status = "archived"
+
+    quiz.status = "active"
+    quiz.approved_by = user.id
+    quiz.approved_at = utcnow()
+
+    _append_audit(
+        db,
+        actor=user,
+        action="posh_quiz_approved",
+        target_type="compliance_quiz",
+        target_id=str(quiz.id),
+        pii_masked=True,
+        details={"policy_source": quiz.policy_source, "pass_threshold": quiz.pass_threshold},
+    )
+    db.commit()
+    db.refresh(quiz)
+    return {"quiz": _serialize_quiz(quiz, include_answers=True)}
+
+
+@ai_router.get("/posh-quiz/active")
+def get_active_posh_quiz(
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    active = (
+        db.query(ComplianceQuiz)
+        .filter_by(status="active")
+        .order_by(ComplianceQuiz.id.desc())
+        .first()
+    )
+    if active is None:
+        return {
+            "quiz": None,
+            "attempt_count": 0,
+            "failed_count": 0,
+            "passed": False,
+            "last_score": None,
+            "total": 0,
+        }
+
+    attempts = (
+        db.query(ComplianceQuizAttempt)
+        .filter_by(quiz_id=active.id, employee_id=user.id)
+        .order_by(ComplianceQuizAttempt.attempt_number.asc())
+        .all()
+    )
+    passed = any(a.passed for a in attempts)
+    failed_count = sum(1 for a in attempts if not a.passed)
+    last_score = attempts[-1].score if attempts else None
+    serialized = _serialize_quiz(active, include_answers=False)
+
+    return {
+        "quiz": serialized,
+        "attempt_count": len(attempts),
+        "failed_count": failed_count,
+        "passed": passed,
+        "last_score": last_score,
+        "total": len(serialized["questions"]),
+    }
+
+
+@ai_router.post("/posh-quiz/submit")
+def submit_posh_quiz(
+    payload: QuizSubmitRequest,
+    user: Employee = Depends(get_current_user),
+    db: Session = Depends(get_db),
+) -> dict[str, Any]:
+    quiz = db.get(ComplianceQuiz, payload.quiz_id)
+    if quiz is None or quiz.status != "active":
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail="Active POSH & PII quiz not found.",
+        )
+
+    questions = json.loads(quiz.questions_json or "[]")
+    total = len(questions)
+    score = 0
+    feedback: list[dict[str, Any]] = []
+
+    for q in questions:
+        qid = q["id"]
+        submitted = payload.answers.get(qid)
+        is_correct = False
+        if q["type"] == "mcq":
+            try:
+                is_correct = submitted is not None and int(submitted) == int(q["correct_index"])
+            except (TypeError, ValueError):
+                is_correct = False
+        elif q["type"] == "short_exact":
+            norm_sub = _normalize_short_answer(str(submitted or ""))
+            accepted = {_normalize_short_answer(a) for a in (q.get("accepted_answers") or [])}
+            is_correct = bool(norm_sub) and norm_sub in accepted
+
+        if is_correct:
+            score += 1
+        feedback.append(
+            {
+                "id": qid,
+                "correct": is_correct,
+                "explanation": q.get("explanation") or "",
+            }
+        )
+
+    passed = score >= quiz.pass_threshold
+    prior_attempts = (
+        db.query(ComplianceQuizAttempt)
+        .filter_by(quiz_id=quiz.id, employee_id=user.id)
+        .all()
+    )
+    attempt_number = len(prior_attempts) + 1
+    failed_attempts = sum(1 for a in prior_attempts if not a.passed) + (0 if passed else 1)
+
+    attempt = ComplianceQuizAttempt(
+        quiz_id=quiz.id,
+        employee_id=user.id,
+        score=score,
+        total=total,
+        passed=passed,
+        attempt_number=attempt_number,
+        created_at=utcnow(),
+    )
+    db.add(attempt)
+    db.flush()
+
+    templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
+    emp_tasks = db.query(EmployeeTask).filter_by(employee_id=user.id).all()
+
+    if passed:
+        for t in emp_tasks:
+            tpl = templates_by_key.get(t.task_key)
+            if tpl and (tpl.is_compliance or t.task_key == "posh_pii_training"):
+                t.status = "completed"
+                t.completed_at = utcnow()
+                t.feedback_note = f"Verified via POSH Proof Quiz ({score}/{total})"
+
+        db.add(
+            ActivityEvent(
+                employee_id=user.id,
+                event_type="posh_quiz_passed",
+                title=f"{user.name} passed POSH & PII proof quiz ({score}/{total}) — sensitive access unlocked",
+                actor_id=user.id,
+                importance="high",
+                metadata_json=json.dumps({"quiz_id": quiz.id, "score": score, "total": total}),
+            )
+        )
+        _append_audit(
+            db,
+            actor=user,
+            action="posh_quiz_passed",
+            target_type="compliance_quiz",
+            target_id=str(quiz.id),
+            pii_masked=True,
+            details={"score": score, "total": total, "attempt_number": attempt_number},
+        )
+        _append_audit(
+            db,
+            actor=user,
+            action="compliance_unlocked",
+            target_type="employee",
+            target_id=user.id,
+            pii_masked=True,
+            details={"reason": "posh_quiz_passed", "quiz_id": quiz.id, "score": score},
+        )
+    else:
+        _append_audit(
+            db,
+            actor=user,
+            action="posh_quiz_failed",
+            target_type="compliance_quiz",
+            target_id=str(quiz.id),
+            pii_masked=True,
+            details={"score": score, "total": total, "attempt_number": attempt_number},
+        )
+        if failed_attempts >= 2:
+            hr_lead = (
+                db.get(Employee, "hr_ananya")
+                or db.query(Employee).filter_by(role_type="hr").order_by(Employee.id.asc()).first()
+            )
+            if hr_lead is not None:
+                hr_first = hr_lead.name.split()[0] if hr_lead.name else "HR"
+                subject = f"[CRITICAL] POSH Quiz Support Needed — {user.name} ({failed_attempts} failed attempts)"
+                draft_body = "\n".join(
+                    [
+                        f"Hi {hr_first},",
+                        "",
+                        (
+                            f"{user.name} ({user.designation}, {user.entity}) has {failed_attempts} failed attempts "
+                            f"on the POSH & PII Proof Quiz (latest score: {score}/{total}). Sensitive access remains LOCKED."
+                        ),
+                        "",
+                        "Suggested next step:",
+                        "- Schedule a brief 1:1 POSH & PII policy walkthrough before their next attempt.",
+                        "",
+                        "Thanks,",
+                        "Rampway AI People Innovation",
+                    ]
+                )
+                _upsert_pending_action(
+                    db,
+                    action_type="posh_quiz_support_hr",
+                    target_owner_id=hr_lead.id,
+                    target_role="hr",
+                    recipient_email=hr_lead.email,
+                    priority="critical",
+                    bundled_employee_ids=[user.id],
+                    subject=subject,
+                    draft_body=draft_body,
+                    employee_id=user.id,
+                )
+
+    db.commit()
+
+    surveys = db.query(Survey).filter_by(employee_id=user.id).all()
+    metrics = compute_employee_metrics(user, emp_tasks, templates_by_key, surveys, today=get_demo_today(db))
+
+    return {
+        "score": score,
+        "total": total,
+        "pass_threshold": quiz.pass_threshold,
+        "passed": passed,
+        "attempt_number": attempt_number,
+        "failed_attempts": failed_attempts,
+        "sensitive_access_status": metrics.sensitive_access_status,
+        "feedback": feedback,
+    }
 

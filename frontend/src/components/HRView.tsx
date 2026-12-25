@@ -37,6 +37,7 @@ import type {
   BundledDigest,
   DemoClock,
   Employee,
+  HRPoshQuizResponse,
   HROverview,
   MCPConnector,
   MCPToolsResponse,
@@ -45,6 +46,7 @@ import type {
   Pillar,
   PolicyDoc,
   OwnerType,
+  QuizQuestion,
   SweepSummary,
   ToastMessage,
 } from "../types";
@@ -95,6 +97,7 @@ const ACTION_TYPE_LABELS: Record<string, string> = {
   overdue_reminder_bundle: "Reminder Bundle",
   overdue_escalation_hr: "HR Escalation",
   negative_survey_hr_review: "Confidential HR Review",
+  posh_quiz_support_hr: "POSH Quiz Support",
   ai_review: "AI Review",
   manager_digest: "Manager Digest",
   joiner_nudge: "Joiner Nudge",
@@ -230,6 +233,14 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const [policyFeedback, setPolicyFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
   const [policyInputKey, setPolicyInputKey] = useState(0);
 
+  // HR-owned POSH proof quiz state
+  const [poshQuizData, setPoshQuizData] = useState<HRPoshQuizResponse | null>(null);
+  const [quizDraftEdits, setQuizDraftEdits] = useState<QuizQuestion[]>([]);
+  const [quizDraftId, setQuizDraftId] = useState<number | null>(null);
+  const [quizBusy, setQuizBusy] = useState<"generate" | "approve" | null>(null);
+  const [quizFeedback, setQuizFeedback] = useState<{ kind: "success" | "error"; text: string } | null>(null);
+  const [quizExpanded, setQuizExpanded] = useState(false);
+
   const [activeReview, setActiveReview] = useState<AIReview | null>(null);
   const [activeDigest, setActiveDigest] = useState<BundledDigest | null>(null);
   const [activeNotion, setActiveNotion] = useState<NotionSyncResult | null>(null);
@@ -262,7 +273,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [ov, q, logs, mcp, toolsRes, users, pols, clk] = await Promise.all([
+      const [ov, q, logs, mcp, toolsRes, users, pols, clk, pQuiz] = await Promise.all([
         api.getHROverview(currentUser.id),
         api.getActionQueue(currentUser.id),
         api.getAuditLogs(currentUser.id),
@@ -277,6 +288,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
         api.getDemoUsers(),
         api.getPolicies(currentUser.id),
         api.getDemoClock(currentUser.id).catch(() => null),
+        api.getHRPoshQuiz(currentUser.id).catch(() => null),
       ]);
       setOverview(ov);
       setQueue(q);
@@ -286,6 +298,17 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
       setAllUsers(users);
       setPolicies(pols);
       setDemoClock(clk);
+      setPoshQuizData(pQuiz);
+      const editable = pQuiz?.draft ?? pQuiz?.active ?? null;
+      if (editable) {
+        setQuizDraftId(editable.id);
+        setQuizDraftEdits(editable.questions.map((qq) => ({ ...qq, options: qq.options ? [...qq.options] : undefined, accepted_answers: qq.accepted_answers ? [...qq.accepted_answers] : undefined })));
+        setQuizExpanded(Boolean(pQuiz?.draft));
+      } else {
+        setQuizDraftId(null);
+        setQuizDraftEdits([]);
+        setQuizExpanded(false);
+      }
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to load HR data";
       onToast("danger", msg);
@@ -516,6 +539,75 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
     } finally {
       setUploadingPolicy(false);
     }
+  };
+
+  const handleGenerateQuizDraft = async () => {
+    setQuizBusy("generate");
+    setQuizFeedback(null);
+    try {
+      const res = await api.generatePoshQuizDraft(currentUser.id);
+      setQuizDraftId(res.quiz.id);
+      setQuizDraftEdits(
+        res.quiz.questions.map((q) => ({
+          ...q,
+          options: q.options ? [...q.options] : undefined,
+          accepted_answers: q.accepted_answers ? [...q.accepted_answers] : undefined,
+        }))
+      );
+      setQuizFeedback({
+        kind: "success",
+        text: `Draft quiz generated from ${res.quiz.policy_source} (${res.mode}). Review and approve to publish.`,
+      });
+      setQuizExpanded(true);
+      onToast("success", "POSH proof quiz draft ready for review");
+      await loadAll();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to generate quiz draft";
+      setQuizFeedback({ kind: "error", text: msg });
+      onToast("danger", msg);
+    } finally {
+      setQuizBusy(null);
+    }
+  };
+
+  const handleApproveQuiz = async () => {
+    if (!quizDraftId) return;
+    setQuizBusy("approve");
+    setQuizFeedback(null);
+    try {
+      const res = await api.approvePoshQuiz(quizDraftId, currentUser.id, quizDraftEdits);
+      setQuizFeedback({
+        kind: "success",
+        text: `Quiz #${res.quiz.id} approved and published as Active. Joiners must pass ${res.quiz.pass_threshold}/4 to unlock sensitive access.`,
+      });
+      setQuizExpanded(false);
+      onToast("success", "POSH proof quiz published");
+      await loadAll();
+      onDataChanged();
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to approve quiz";
+      setQuizFeedback({ kind: "error", text: msg });
+      onToast("danger", msg);
+    } finally {
+      setQuizBusy(null);
+    }
+  };
+
+  const updateQuizQuestion = (idx: number, patch: Partial<QuizQuestion>) => {
+    setQuizDraftEdits((prev) =>
+      prev.map((q, i) => (i === idx ? { ...q, ...patch } : q))
+    );
+  };
+
+  const updateQuizOption = (qIdx: number, optIdx: number, value: string) => {
+    setQuizDraftEdits((prev) =>
+      prev.map((q, i) => {
+        if (i !== qIdx) return q;
+        const opts = [...(q.options ?? ["", "", "", ""])];
+        opts[optIdx] = value;
+        return { ...q, options: opts };
+      })
+    );
   };
 
   const handleTargetRoleChange = (role: string) => {
@@ -1447,6 +1539,223 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
                 {uploadingPolicy ? "Updating Policy…" : "Upload & Update Policy"}
               </button>
             </form>
+          </section>
+
+          {/* HR-Owned POSH Proof Quiz */}
+          <section className="rw-card space-y-5">
+            {quizDraftEdits.length > 0 && !quizExpanded ? (
+              <div className="space-y-4">
+                <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-[15px] font-semibold text-[#1C1917]">
+                        {poshQuizData?.active?.title || "POSH & PII Compliance Proof Quiz"}
+                      </h3>
+                      <span
+                        className={
+                          poshQuizData?.draft
+                            ? "rw-badge rw-badge-warning"
+                            : "rw-badge rw-badge-success"
+                        }
+                      >
+                        {poshQuizData?.draft ? "Draft Ready" : "Active"}
+                      </span>
+                    </div>
+                    <p className="text-[12px] text-[#78716C] rw-tabular">
+                      4 questions · Pass {poshQuizData?.active?.pass_threshold ?? 3}/4 ·{" "}
+                      {poshQuizData?.stats.passed ?? 0} Passed /{" "}
+                      {poshQuizData?.stats.failed ?? 0} Failed
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => setQuizExpanded(true)}
+                      className="rw-btn-ghost py-1.5 text-[12.5px]"
+                    >
+                      Preview / Edit
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleGenerateQuizDraft}
+                      disabled={quizBusy !== null}
+                      className="rw-btn-ghost py-1.5 text-[12.5px]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      {quizBusy === "generate" ? "Generating…" : "Generate New Draft"}
+                    </button>
+                  </div>
+                </div>
+                {quizFeedback && (
+                  <div
+                    className={
+                      quizFeedback.kind === "success"
+                        ? "rounded-lg border border-[#D9F99D] bg-[#F7FEE7] px-4 py-2.5 text-[12.5px] font-medium text-[#3F6212]"
+                        : "rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] font-medium text-[#991B1B]"
+                    }
+                  >
+                    {quizFeedback.text}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <>
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-[15px] font-semibold text-[#1C1917]">
+                        POSH Proof Quiz (HR Controlled)
+                      </h3>
+                      <span
+                        className={
+                          poshQuizData?.draft
+                            ? "rw-badge rw-badge-warning"
+                            : poshQuizData?.active
+                              ? "rw-badge rw-badge-success"
+                              : "rw-badge"
+                        }
+                      >
+                        {poshQuizData?.draft
+                          ? "Draft Ready"
+                          : poshQuizData?.active
+                            ? "Active"
+                            : "No Quiz"}
+                      </span>
+                    </div>
+                    <p className="text-[12px] text-[#78716C] rw-tabular">
+                      Source: {poshQuizData?.policy_source || "02_posh_and_pii_policy.pdf"} ·
+                      Pass threshold: 3/4 · Attempts: {poshQuizData?.stats.passed ?? 0} passed /{" "}
+                      {poshQuizData?.stats.failed ?? 0} failed
+                    </p>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {quizDraftEdits.length > 0 && !poshQuizData?.draft && (
+                      <button
+                        type="button"
+                        onClick={() => setQuizExpanded(false)}
+                        className="rw-btn-ghost py-1.5 text-[12.5px]"
+                      >
+                        Collapse
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleGenerateQuizDraft}
+                      disabled={quizBusy !== null}
+                      className="rw-btn-ghost py-1.5 text-[12.5px]"
+                    >
+                      <RefreshCw className="h-3.5 w-3.5" />
+                      {quizBusy === "generate"
+                        ? "Generating…"
+                        : poshQuizData?.active
+                          ? "Generate New Draft"
+                          : "Generate Draft Quiz"}
+                    </button>
+                    {quizDraftId && quizDraftEdits.length === 4 && (
+                      <button
+                        type="button"
+                        onClick={handleApproveQuiz}
+                        disabled={quizBusy !== null}
+                        className="rw-btn-primary py-1.5 text-[12.5px]"
+                      >
+                        <Check className="h-3.5 w-3.5" />
+                        {quizBusy === "approve" ? "Publishing…" : "Approve & Publish Quiz"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {quizFeedback && (
+                  <div
+                    className={
+                      quizFeedback.kind === "success"
+                        ? "rounded-lg border border-[#D9F99D] bg-[#F7FEE7] px-4 py-2.5 text-[12.5px] font-medium text-[#3F6212]"
+                        : "rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] font-medium text-[#991B1B]"
+                    }
+                  >
+                    {quizFeedback.text}
+                  </div>
+                )}
+
+                {quizDraftEdits.length === 0 ? (
+                  <div className="rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] px-4 py-6 text-center text-[12.5px] text-[#78716C]">
+                    No quiz drafted yet. Click <span className="font-medium text-[#1C1917]">Generate Draft Quiz</span> to draft 3 MCQs and 1 short-answer question from the active POSH policy PDF.
+                  </div>
+                ) : (
+                  <div className="space-y-4">
+                {quizDraftEdits.map((q, qIdx) => (
+                  <div
+                    key={q.id}
+                    className="space-y-3 rounded-lg border border-[#E7E5E4] bg-[#FAFAF9]/60 p-4"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[12px] font-semibold uppercase tracking-[0.04em] text-[#57534E]">
+                        Question {qIdx + 1} · {q.type === "mcq" ? "Multiple Choice" : "One-Word / Phrase"}
+                      </span>
+                    </div>
+                    <input
+                      type="text"
+                      value={q.prompt}
+                      onChange={(e) => updateQuizQuestion(qIdx, { prompt: e.target.value })}
+                      className="rw-input w-full bg-[#FFFFFF]"
+                    />
+
+                    {q.type === "mcq" ? (
+                      <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                        {(q.options ?? ["", "", "", ""]).map((opt, oIdx) => (
+                          <label
+                            key={oIdx}
+                            className="flex items-center gap-2 rounded-lg border border-[#E7E5E4] bg-[#FFFFFF] px-3 py-1.5"
+                          >
+                            <input
+                              type="radio"
+                              name={`hr-q-${q.id}`}
+                              checked={q.correct_index === oIdx}
+                              onChange={() => updateQuizQuestion(qIdx, { correct_index: oIdx })}
+                            />
+                            <input
+                              type="text"
+                              value={opt}
+                              onChange={(e) => updateQuizOption(qIdx, oIdx, e.target.value)}
+                              className="w-full bg-transparent text-[12.5px] text-[#1C1917] focus:outline-none"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    ) : (
+                      <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#57534E]">
+                        <span>Accepted answers (comma-separated, case-insensitive)</span>
+                        <input
+                          type="text"
+                          value={(q.accepted_answers ?? []).join(", ")}
+                          onChange={(e) =>
+                            updateQuizQuestion(qIdx, {
+                              accepted_answers: e.target.value
+                                .split(",")
+                                .map((s) => s.trim())
+                                .filter(Boolean),
+                            })
+                          }
+                          className="rw-input w-full bg-[#FFFFFF]"
+                        />
+                      </label>
+                    )}
+
+                    <label className="flex flex-col gap-1 text-[11.5px] font-medium text-[#57534E]">
+                      <span>Explanation (shown after submit)</span>
+                      <input
+                        type="text"
+                        value={q.explanation}
+                        onChange={(e) => updateQuizQuestion(qIdx, { explanation: e.target.value })}
+                        className="rw-input w-full bg-[#FFFFFF] text-[12px]"
+                      />
+                    </label>
+                  </div>
+                ))}
+              </div>
+                )}
+              </>
+            )}
           </section>
         </div>
       )}

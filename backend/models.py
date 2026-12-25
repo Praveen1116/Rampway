@@ -125,3 +125,35 @@ class AppState(Base):
     value: Mapped[str] = mapped_column(String(200), nullable=False, default="0")
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
 
+
+class ComplianceQuiz(Base):
+    """HR-owned POSH & PII proof quiz generated from the active policy PDF."""
+
+    __tablename__ = "compliance_quizzes"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    policy_source: Mapped[str] = mapped_column(String(160), nullable=False)
+    title: Mapped[str] = mapped_column(String(200), nullable=False)
+    questions_json: Mapped[str] = mapped_column(Text, nullable=False)
+    pass_threshold: Mapped[int] = mapped_column(Integer, nullable=False, default=3)
+    status: Mapped[str] = mapped_column(String(20), nullable=False, default="draft")  # draft / active / archived
+    created_by: Mapped[str] = mapped_column(String(64), ForeignKey("employees.id"), nullable=False)
+    approved_by: Mapped[Optional[str]] = mapped_column(String(64), ForeignKey("employees.id"), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+    approved_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+class ComplianceQuizAttempt(Base):
+    """Deterministic grading record for each joiner attempt on a POSH & PII quiz."""
+
+    __tablename__ = "compliance_quiz_attempts"
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    quiz_id: Mapped[int] = mapped_column(Integer, ForeignKey("compliance_quizzes.id"), nullable=False, index=True)
+    employee_id: Mapped[str] = mapped_column(String(64), ForeignKey("employees.id"), nullable=False, index=True)
+    score: Mapped[int] = mapped_column(Integer, nullable=False)
+    total: Mapped[int] = mapped_column(Integer, nullable=False)
+    passed: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
+    attempt_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, default=utcnow)
+

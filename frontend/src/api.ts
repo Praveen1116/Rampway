@@ -1,8 +1,10 @@
 import type {
   AIReview,
   ActionQueueItem,
+  ActivePoshQuizResponse,
   AuditLog,
   BundledDigest,
+  ComplianceQuiz,
   CopilotResponse,
   DSARExport,
   Dashboard,
@@ -10,12 +12,15 @@ import type {
   DemoClockAdvanceResponse,
   Employee,
   EmployeeSummary,
+  HRPoshQuizResponse,
   HROverview,
   MCPConnector,
   MCPToolsResponse,
   NotionSyncResult,
   PolicyDoc,
   PolicyUploadResult,
+  QuizQuestion,
+  QuizSubmitResult,
   Survey,
   SurveyType,
   SweepSummary,
@@ -203,6 +208,32 @@ export const api = {
     apiFetch<SweepSummary>("/api/hr/sweep", {
       method: "POST",
       userId,
+    }),
+
+  getHRPoshQuiz: (userId: string) =>
+    apiFetch<HRPoshQuizResponse>("/api/hr/posh-quiz", { userId }),
+
+  generatePoshQuizDraft: (userId: string) =>
+    apiFetch<{ quiz: ComplianceQuiz; mode: string }>("/api/hr/posh-quiz/generate", {
+      method: "POST",
+      userId,
+    }),
+
+  approvePoshQuiz: (quizId: number, userId: string, questions?: QuizQuestion[]) =>
+    apiFetch<{ quiz: ComplianceQuiz }>(`/api/hr/posh-quiz/${quizId}/approve`, {
+      method: "POST",
+      userId,
+      body: JSON.stringify(questions ? { questions } : {}),
+    }),
+
+  getActivePoshQuiz: (userId: string) =>
+    apiFetch<ActivePoshQuizResponse>("/api/posh-quiz/active", { userId }),
+
+  submitPoshQuiz: (quizId: number, answers: Record<string, string | number>, userId: string) =>
+    apiFetch<QuizSubmitResult>("/api/posh-quiz/submit", {
+      method: "POST",
+      userId,
+      body: JSON.stringify({ quiz_id: quizId, answers }),
     }),
 
   getPolicies: (userId: string) =>

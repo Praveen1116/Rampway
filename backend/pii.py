@@ -91,13 +91,26 @@ def mask_pii(text: str, known_names: list[str] | None = None) -> tuple[str, dict
 
 
 def unmask_pii(text: str, reverse_map: dict[str, str]) -> str:
-    """Restore masked placeholders back to their original values locally."""
+    """Restore masked placeholders (both [PERSON_1] and bare PERSON_1) locally."""
     if not text or not reverse_map:
         return text
 
-    # Single-pass replacement ordered longest-key-first to avoid [EMAIL_1] vs [EMAIL_10]
-    pattern = re.compile("|".join(re.escape(k) for k in sorted(reverse_map, key=len, reverse=True)))
-    return pattern.sub(lambda m: reverse_map[m.group(0)], text)
+    expanded: dict[str, str] = {}
+    for key, val in reverse_map.items():
+        expanded[key] = val
+        if key.startswith("[") and key.endswith("]"):
+            bare = key[1:-1]
+            if bare:
+                expanded.setdefault(bare, val)
+
+    # Single-pass replacement ordered longest-key-first to avoid [EMAIL_1] vs [EMAIL_10];
+    # bare tokens require word boundaries so partial identifiers are never mutated.
+    parts: list[str] = []
+    for k in sorted(expanded, key=len, reverse=True):
+        esc = re.escape(k)
+        parts.append(esc if (k.startswith("[") and k.endswith("]")) else rf"\b{esc}\b")
+    pattern = re.compile("|".join(parts))
+    return pattern.sub(lambda m: expanded[m.group(0)], text)
 
 
 if __name__ == "__main__":
@@ -125,6 +138,12 @@ if __name__ == "__main__":
     restored = unmask_pii(masked_out, mapping)
     expected = sample.replace("aarav mehta", "Aarav Mehta")
     assert restored == expected, f"Round-trip mismatch:\nGOT: {restored}\nEXP: {expected}"
+
+    # Verify bare (bracketless) placeholder tokens also restore cleanly
+    bare_map = {"[PERSON_1]": "Aarav Mehta", "[PERSON_2]": "Sneha Iyer"}
+    assert unmask_pii("Notify [PERSON_1] and PERSON_2 about onboarding.", bare_map) == (
+        "Notify Aarav Mehta and Sneha Iyer about onboarding."
+    )
 
     # Verify empty string handling
     assert mask_pii("") == ("", {})

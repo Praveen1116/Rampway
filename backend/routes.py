@@ -319,6 +319,17 @@ def update_task(
             detail="Joiners can only update joiner-owned tasks",
         )
 
+    # Hard no-manual-bypass guard (all roles): POSH & PII requires passing the HR-approved proof quiz
+    if (
+        payload.status == "completed"
+        and tpl is not None
+        and (tpl.is_compliance or tpl.task_key == "posh_pii_training")
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="POSH & PII Training requires passing the HR-approved proof quiz.",
+        )
+
     # Hard dependency guard (all roles): block marking a task completed before its prerequisite
     if payload.status == "completed" and tpl is not None and tpl.depends_on_key:
         prereq_task = (

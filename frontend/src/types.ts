@@ -351,3 +351,75 @@ export interface DemoClockAdvanceResponse {
   sweep: SweepSummary;
 }
 
+export interface QuizQuestion {
+  id: string;
+  type: "mcq" | "short_exact";
+  prompt: string;
+  options?: string[];
+  correct_index?: number;
+  accepted_answers?: string[];
+  explanation: string;
+}
+
+export interface PublicQuizQuestion {
+  id: string;
+  type: "mcq" | "short_exact";
+  prompt: string;
+  options?: string[];
+}
+
+export interface ComplianceQuiz {
+  id: number;
+  policy_source: string;
+  title: string;
+  pass_threshold: number;
+  status: "draft" | "active" | "archived";
+  created_by: string;
+  approved_by: string | null;
+  created_at: string | null;
+  approved_at: string | null;
+  questions: QuizQuestion[];
+}
+
+export interface HRPoshQuizResponse {
+  policy_source: string;
+  draft: ComplianceQuiz | null;
+  active: ComplianceQuiz | null;
+  stats: {
+    passed: number;
+    failed: number;
+    total_attempts: number;
+  };
+}
+
+export interface ActivePoshQuizResponse {
+  quiz: {
+    id: number;
+    policy_source: string;
+    title: string;
+    pass_threshold: number;
+    status: string;
+    questions: PublicQuizQuestion[];
+  } | null;
+  attempt_count: number;
+  failed_count: number;
+  passed: boolean;
+  last_score: number | null;
+  total: number;
+}
+
+export interface QuizSubmitResult {
+  score: number;
+  total: number;
+  pass_threshold: number;
+  passed: boolean;
+  attempt_number: number;
+  failed_attempts: number;
+  sensitive_access_status: "LOCKED" | "UNLOCKED";
+  feedback: Array<{
+    id: string;
+    correct: boolean;
+    explanation: string;
+  }>;
+}
+

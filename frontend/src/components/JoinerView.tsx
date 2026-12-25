@@ -15,11 +15,13 @@ import { formatIST, formatLabel } from "../utils/format";
 import { buildJoinerPlanPrompt, getTodaysFocusTasks } from "../utils/priority";
 import { TodaysFocusCard } from "./TodaysFocusCard";
 import type {
+  ActivePoshQuizResponse,
   DSARExport,
   Dashboard,
   Employee,
   Phase,
   Pillar,
+  QuizSubmitResult,
   SurveyType,
   TaskItem,
   TaskStatus,
@@ -86,17 +88,58 @@ export function JoinerView({
   const [dsarLoading, setDsarLoading] = useState(false);
   const [showAllActivity, setShowAllActivity] = useState(false);
 
+  // POSH Proof Quiz state
+  const [poshQuiz, setPoshQuiz] = useState<ActivePoshQuizResponse | null>(null);
+  const [quizOpen, setQuizOpen] = useState(false);
+  const [quizAnswers, setQuizAnswers] = useState<Record<string, string | number>>({});
+  const [quizSubmitting, setQuizSubmitting] = useState(false);
+  const [quizResult, setQuizResult] = useState<QuizSubmitResult | null>(null);
+  const [quizError, setQuizError] = useState<string | null>(null);
+
   const loadDashboard = async () => {
     setLoading(true);
     setError(null);
     try {
-      const data = await api.getDashboard(currentUser.id, currentUser.id);
+      const [data, activeQuiz] = await Promise.all([
+        api.getDashboard(currentUser.id, currentUser.id),
+        api.getActivePoshQuiz(currentUser.id).catch(() => null),
+      ]);
       setDashboard(data);
+      setPoshQuiz(activeQuiz);
     } catch (err) {
       const msg = err instanceof ApiError ? `${err.status ? `${err.status}: ` : ""}${err.message}` : "Failed to load dashboard";
       setError(msg);
     } finally {
       setLoading(false);
+    }
+  };
+
+  const openPoshQuizModal = () => {
+    setQuizAnswers({});
+    setQuizResult(null);
+    setQuizError(null);
+    setQuizOpen(true);
+  };
+
+  const handleSubmitPoshQuiz = async () => {
+    if (!poshQuiz?.quiz) return;
+    setQuizSubmitting(true);
+    setQuizError(null);
+    try {
+      const res = await api.submitPoshQuiz(poshQuiz.quiz.id, quizAnswers, currentUser.id);
+      setQuizResult(res);
+      await loadDashboard();
+      onDataChanged();
+      if (res.passed) {
+        onToast("success", `POSH Quiz passed (${res.score}/${res.total}) — Sensitive access unlocked`);
+      } else {
+        onToast("warning", `Score ${res.score}/${res.total} — Review feedback and retry`);
+      }
+    } catch (err) {
+      const msg = err instanceof ApiError ? err.message : "Failed to submit quiz";
+      setQuizError(msg);
+    } finally {
+      setQuizSubmitting(false);
     }
   };
 
@@ -502,35 +545,66 @@ export function JoinerView({
                       </div>
 
                       <div className="flex shrink-0 flex-col items-end gap-1">
-                        <div className="flex items-center gap-2">
-                          <span className={STATUS_BADGE[task.status]}>
-                            {task.status === "completed" && <CheckCircle2 className="h-3 w-3" />}
-                            {task.status.replace("_", " ")}
-                          </span>
-                          {task.owner_type === "joiner" && (
-                            <select
-                              aria-label={`Status for ${task.title}`}
-                              value={task.status}
-                              disabled={updatingTaskId === task.id}
-                              onChange={(e) => handleStatusChange(task, e.target.value as TaskStatus)}
-                              className="rw-input py-1.5 text-[12px]"
-                            >
-                              <option value="not_started">Not Started</option>
-                              <option value="in_progress">In Progress</option>
-                              <option
-                                value="completed"
-                                disabled={task.is_blocked && task.status !== "completed"}
+                        {task.is_compliance || task.task_key === "posh_pii_training" ? (
+                          task.status === "completed" ? (
+                            <span className="rw-badge rw-badge-success">
+                              <CheckCircle2 className="h-3 w-3" />
+                              Completed · Verified
+                            </span>
+                          ) : poshQuiz?.quiz ? (
+                            <div className="flex flex-col items-end gap-1">
+                              <button
+                                type="button"
+                                onClick={openPoshQuizModal}
+                                className="rw-btn-primary py-1.5 text-[12px]"
                               >
-                                Completed
-                              </option>
-                            </select>
-                          )}
-                        </div>
-                        {task.owner_type === "joiner" && task.is_blocked && task.status !== "completed" && task.depends_on_key && (
-                          <span className="max-w-[240px] text-right text-[11px] text-[#92400E]">
-                            Blocked until {taskTitleByKey.get(task.depends_on_key) ?? task.depends_on_key} is done
-                          </span>
+                                Take POSH Quiz
+                              </button>
+                              {poshQuiz.failed_count > 0 && (
+                                <span className="rw-badge rw-badge-warning rw-tabular">
+                                  Attempt {poshQuiz.attempt_count} failed · Retry
+                                </span>
+                              )}
+                            </div>
+                          ) : (
+                            <span className="rw-badge">Quiz pending HR approval</span>
+                          )
+                        ) : (
+                          <div className="flex items-center gap-2">
+                            <span className={STATUS_BADGE[task.status]}>
+                              {task.status === "completed" && <CheckCircle2 className="h-3 w-3" />}
+                              {task.status.replace("_", " ")}
+                            </span>
+                            {task.owner_type === "joiner" && (
+                              <select
+                                aria-label={`Status for ${task.title}`}
+                                value={task.status}
+                                disabled={updatingTaskId === task.id}
+                                onChange={(e) => handleStatusChange(task, e.target.value as TaskStatus)}
+                                className="rw-input py-1.5 text-[12px]"
+                              >
+                                <option value="not_started">Not Started</option>
+                                <option value="in_progress">In Progress</option>
+                                <option
+                                  value="completed"
+                                  disabled={task.is_blocked && task.status !== "completed"}
+                                >
+                                  Completed
+                                </option>
+                              </select>
+                            )}
+                          </div>
                         )}
+                        {task.owner_type === "joiner" &&
+                          !task.is_compliance &&
+                          task.task_key !== "posh_pii_training" &&
+                          task.is_blocked &&
+                          task.status !== "completed" &&
+                          task.depends_on_key && (
+                            <span className="max-w-[240px] text-right text-[11px] text-[#92400E]">
+                              Blocked until {taskTitleByKey.get(task.depends_on_key) ?? task.depends_on_key} is done
+                            </span>
+                          )}
                       </div>
                     </li>
                   ))}
@@ -721,6 +795,182 @@ export function JoinerView({
           </div>
         </div>
       )}
+
+      {/* Centered 16:9-proportioned POSH & PII Proof Quiz Modal */}
+      {quizOpen && poshQuiz?.quiz && (() => {
+        const qs = poshQuiz.quiz.questions;
+        const answeredCount = qs.filter((q) => {
+          const v = quizAnswers[q.id];
+          return v !== undefined && String(v).trim() !== "";
+        }).length;
+        return (
+          <div
+            className="fixed inset-0 z-50 flex items-center justify-center bg-[#1C1917]/35 p-4"
+            role="dialog"
+            aria-modal="true"
+            aria-label="POSH & PII Compliance Proof Quiz"
+          >
+            <div className="flex max-h-[85vh] w-full max-w-3xl flex-col rounded-xl border border-[#E7E5E4] bg-[#FFFFFF]">
+              <div className="flex items-center justify-between border-b border-[#E7E5E4] px-6 py-4">
+                <div>
+                  <h2 className="text-[15px] font-semibold text-[#1C1917]">
+                    {poshQuiz.quiz.title}
+                  </h2>
+                  <p className="text-[12px] text-[#78716C] rw-tabular">
+                    Score {poshQuiz.quiz.pass_threshold}/{qs.length} to unlock sensitive access ·{" "}
+                    {answeredCount}/{qs.length} answered
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setQuizOpen(false)}
+                  className="rw-btn-ghost p-1.5"
+                  aria-label="Close quiz modal"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div className="flex-1 overflow-y-auto p-6 space-y-5">
+                {quizError && (
+                  <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] text-[#991B1B]">
+                    {quizError}
+                  </div>
+                )}
+
+                {quizResult ? (
+                  <div className="space-y-4">
+                    <div
+                      className={
+                        quizResult.passed
+                          ? "rounded-xl border border-[#D9F99D] bg-[#F7FEE7] p-5 text-[#3F6212]"
+                          : "rounded-xl border border-[#FECACA] bg-[#FEF2F2] p-5 text-[#991B1B]"
+                      }
+                    >
+                      <div className="text-[16px] font-semibold rw-tabular">
+                        {quizResult.passed ? "Quiz Passed" : "Not Passed Yet"} —{" "}
+                        {quizResult.score}/{quizResult.total}
+                      </div>
+                      <p className="mt-1 text-[13px]">
+                        {quizResult.passed
+                          ? `POSH & PII Training is verified complete. Sensitive access is now ${quizResult.sensitive_access_status}.`
+                          : `Attempt #${quizResult.attempt_number}. You need ${quizResult.pass_threshold}/${quizResult.total} to unlock sensitive access. Review explanations below and retry.`}
+                      </p>
+                    </div>
+
+                    <div className="space-y-2.5">
+                      {qs.map((q, idx) => {
+                        const fb = quizResult.feedback.find((f) => f.id === q.id);
+                        return (
+                          <div
+                            key={q.id}
+                            className="rounded-lg border border-[#E7E5E4] bg-[#FAFAF9] p-3.5 text-[12.5px]"
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="font-medium text-[#1C1917]">
+                                Q{idx + 1}. {q.prompt}
+                              </span>
+                              <span
+                                className={
+                                  fb?.correct
+                                    ? "rw-badge rw-badge-success shrink-0"
+                                    : "rw-badge rw-badge-danger shrink-0"
+                                }
+                              >
+                                {fb?.correct ? "Correct" : "Incorrect"}
+                              </span>
+                            </div>
+                            {fb?.explanation && (
+                              <p className="mt-1 text-[12px] text-[#57534E]">{fb.explanation}</p>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : (
+                  <div className="space-y-5">
+                    {qs.map((q, idx) => (
+                      <div key={q.id} className="space-y-2.5">
+                        <div className="text-[13.5px] font-medium text-[#1C1917]">
+                          {idx + 1}. {q.prompt}
+                        </div>
+                        {q.type === "mcq" ? (
+                          <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                            {(q.options ?? []).map((opt, oIdx) => {
+                              const selected = quizAnswers[q.id] === oIdx;
+                              return (
+                                <label
+                                  key={oIdx}
+                                  className={
+                                    selected
+                                      ? "flex items-start gap-2.5 rounded-lg border border-[#1C1917] bg-[#FAFAF9] px-3.5 py-2.5 text-[12.5px] text-[#1C1917]"
+                                      : "flex items-start gap-2.5 rounded-lg border border-[#E7E5E4] bg-[#FFFFFF] px-3.5 py-2.5 text-[12.5px] text-[#57534E] hover:border-[#D6D3D1]"
+                                  }
+                                >
+                                  <input
+                                    type="radio"
+                                    name={`joiner-q-${q.id}`}
+                                    className="mt-0.5"
+                                    checked={selected}
+                                    onChange={() =>
+                                      setQuizAnswers((prev) => ({ ...prev, [q.id]: oIdx }))
+                                    }
+                                  />
+                                  <span>{opt}</span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <input
+                            type="text"
+                            value={String(quizAnswers[q.id] ?? "")}
+                            onChange={(e) =>
+                              setQuizAnswers((prev) => ({ ...prev, [q.id]: e.target.value }))
+                            }
+                            placeholder="Enter a short answer (e.g., 1–3 words)…"
+                            className="rw-input w-full"
+                          />
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="flex items-center justify-end gap-2 border-t border-[#E7E5E4] px-6 py-3">
+                <button type="button" onClick={() => setQuizOpen(false)} className="rw-btn-ghost">
+                  Close
+                </button>
+                {quizResult ? (
+                  !quizResult.passed && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQuizAnswers({});
+                        setQuizResult(null);
+                      }}
+                      className="rw-btn-primary"
+                    >
+                      Retry Quiz
+                    </button>
+                  )
+                ) : (
+                  <button
+                    type="button"
+                    disabled={quizSubmitting || answeredCount < qs.length}
+                    onClick={handleSubmitPoshQuiz}
+                    className="rw-btn-primary"
+                  >
+                    {quizSubmitting ? "Grading…" : "Submit Quiz"}
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
     </div>
   );
 }
