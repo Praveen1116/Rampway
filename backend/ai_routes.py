@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Optional
 
 from fastapi import APIRouter, Body, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
@@ -239,8 +240,33 @@ class ActionQueueOut(BaseModel):
     draft_body: str
     status: str
     outcome_note: Optional[str] = None
+    error_message: Optional[str] = None
     created_at: datetime
     resolved_at: Optional[datetime] = None
+
+
+_SECRET_LEAK_RE = re.compile(
+    r"(?:Bearer\s+[A-Za-z0-9._\-]+|"
+    r"\b(?:re|gsk|ntn|secret|sk|pk)_[A-Za-z0-9_\-]{6,}|"
+    r"(?:api[_-]?key|token|password|authorization)\s*[:=]\s*['\"]?[^\s,'\";}]+)",
+    re.IGNORECASE,
+)
+
+
+def _sanitize_error_message(raw: Any) -> str:
+    """Return a concise, human-readable error message stripped of secrets and stack traces."""
+    text = str(raw or "").strip()
+    if not text:
+        return "Email delivery failed. Please verify provider configuration and retry."
+    tb_idx = text.find("Traceback (most recent call last)")
+    if tb_idx >= 0:
+        lines = [ln.strip() for ln in text[tb_idx:].splitlines() if ln.strip()]
+        text = lines[-1] if lines else "Email delivery failed."
+    text = " ".join(text.split())
+    text = _SECRET_LEAK_RE.sub("[REDACTED]", text)
+    if len(text) > 220:
+        text = text[:217].rstrip() + "..."
+    return text
 
 
 def _serialize_action(item: ActionQueueItem, emp_map: dict[str, Employee]) -> dict[str, Any]:
@@ -249,6 +275,9 @@ def _serialize_action(item: ActionQueueItem, emp_map: dict[str, Employee]) -> di
         bundled = json.loads(item.bundled_employee_ids_json or "[]")
     except json.JSONDecodeError:
         bundled = []
+    error_msg: Optional[str] = None
+    if item.status == "failed" and item.outcome_note:
+        error_msg = item.outcome_note
     return ActionQueueOut(
         id=item.id,
         target_owner_id=item.target_owner_id,
@@ -262,6 +291,7 @@ def _serialize_action(item: ActionQueueItem, emp_map: dict[str, Employee]) -> di
         draft_body=item.draft_body,
         status=item.status,
         outcome_note=item.outcome_note,
+        error_message=error_msg,
         created_at=item.created_at,
         resolved_at=item.resolved_at,
     ).model_dump(mode="json")
@@ -818,12 +848,12 @@ def approve_action(
     action_id: int,
     user: Employee = Depends(get_current_user),
     db: Session = Depends(get_db),
-) -> dict[str, Any]:
+) -> Any:
     _require_hr(user)
     item = db.get(ActionQueueItem, action_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Action queue item not found")
-    if item.status != "pending_approval":
+    if item.status not in ("pending_approval", "failed"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Action is already '{item.status}'",
@@ -832,17 +862,39 @@ def approve_action(
     owner = db.get(Employee, item.target_owner_id)
     to_email = owner.email if owner else "people-ops-demo@acevector.example"
 
-    mcp_res = send_approved_email(
-        to_email=to_email,
-        subject=item.subject,
-        body=item.draft_body,
-        priority=item.priority,
-        approved=True,
+    try:
+        mcp_res = send_approved_email(
+            to_email=to_email,
+            subject=item.subject,
+            body=item.draft_body,
+            priority=item.priority,
+            approved=True,
+        )
+    except Exception as exc:
+        mcp_res = {
+            "tool": "email",
+            "protocol": "mcp",
+            "transport": "stdio",
+            "status": "error",
+            "to": to_email,
+            "delivered_to": to_email,
+            "subject": item.subject,
+            "priority": item.priority,
+            "error": str(exc),
+        }
+
+    send_succeeded = (
+        isinstance(mcp_res, dict)
+        and mcp_res.get("status") in ("sent", "simulated")
+        and not mcp_res.get("error")
     )
 
-    if mcp_res.get("status") == "error" or mcp_res.get("error"):
-        err_detail = mcp_res.get("error") or "Email MCP tool returned an error."
-        item.outcome_note = f"mcp_status={mcp_res.get('status', 'error')} | error={err_detail}"
+    if not send_succeeded:
+        raw_err = mcp_res.get("error") if isinstance(mcp_res, dict) else "Email MCP returned an invalid response."
+        clean_err = _sanitize_error_message(raw_err)
+        item.status = "failed"
+        item.resolved_at = None
+        item.outcome_note = clean_err
         _append_audit(
             db,
             actor=user,
@@ -853,14 +905,24 @@ def approve_action(
             details={
                 "target_owner_id": item.target_owner_id,
                 "priority": item.priority,
-                "mcp_status": mcp_res.get("status", "error"),
-                "error": err_detail,
+                "mcp_status": mcp_res.get("status", "error") if isinstance(mcp_res, dict) else "error",
+                "error": clean_err,
             },
         )
         db.commit()
-        raise HTTPException(
+        emp_map = {e.id: e for e in db.query(Employee).all()}
+        return JSONResponse(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail=f"Email MCP failed: {err_detail}. Action remains pending_approval.",
+            content={
+                "ok": False,
+                "detail": clean_err,
+                "action": _serialize_action(item, emp_map),
+                "mcp_result": {
+                    **(mcp_res if isinstance(mcp_res, dict) else {}),
+                    "status": "error",
+                    "error": clean_err,
+                },
+            },
         )
 
     item.status = "approved"
@@ -883,7 +945,7 @@ def approve_action(
     )
     db.commit()
     emp_map = {e.id: e for e in db.query(Employee).all()}
-    return {"action": _serialize_action(item, emp_map), "mcp_result": mcp_res}
+    return {"ok": True, "action": _serialize_action(item, emp_map), "mcp_result": mcp_res}
 
 
 @ai_router.post("/action-queue/{action_id}/dismiss")
@@ -896,7 +958,7 @@ def dismiss_action(
     item = db.get(ActionQueueItem, action_id)
     if item is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Action queue item not found")
-    if item.status != "pending_approval":
+    if item.status not in ("pending_approval", "failed"):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail=f"Action is already '{item.status}'",

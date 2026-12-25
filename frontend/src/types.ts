@@ -249,8 +249,9 @@ export interface ActionQueueItem {
   bundled_employee_ids: string[];
   subject: string;
   draft_body: string;
-  status: "pending_approval" | "approved" | "dismissed" | "resolved";
+  status: "pending_approval" | "approved" | "failed" | "dismissed" | "resolved";
   outcome_note: string | null;
+  error_message?: string | null;
   created_at: string;
   resolved_at: string | null;
 }

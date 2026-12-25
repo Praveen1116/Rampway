@@ -180,6 +180,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const [activeDigest, setActiveDigest] = useState<BundledDigest | null>(null);
   const [activeNotion, setActiveNotion] = useState<NotionSyncResult | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [queueError, setQueueError] = useState<string | null>(null);
   const [notionTarget, setNotionTarget] = useState<{ id: string; name: string } | null>(null);
   const [notionNote, setNotionNote] = useState("");
 
@@ -319,14 +320,18 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
 
   const handleApprove = async (actionId: number) => {
     setBusyId(`app:${actionId}`);
+    setQueueError(null);
     try {
       const res = await api.approveAction(actionId, currentUser.id);
       onToast("success", `Action #${actionId} approved · Email MCP: ${res.mcp_result.status}`);
       await loadAll();
       onDataChanged();
     } catch (err) {
-      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Approve failed";
-      onToast("danger", msg);
+      const msg = err instanceof ApiError ? err.message : "Email send failed";
+      setQueueError(`Action #${actionId} failed to send: ${msg}`);
+      onToast("danger", `Action #${actionId} failed to send`);
+      await loadAll();
+      onDataChanged();
     } finally {
       setBusyId(null);
     }
@@ -334,6 +339,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
 
   const handleDismiss = async (actionId: number) => {
     setBusyId(`dis:${actionId}`);
+    setQueueError(null);
     try {
       await api.dismissAction(actionId, currentUser.id);
       onToast("neutral", `Action #${actionId} dismissed`);
@@ -848,6 +854,22 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
       {/* === TAB: ACTION QUEUE === */}
       {tab === "queue" && (
         <section className="space-y-4">
+          {queueError && (
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[12.5px] font-medium text-[#991B1B]">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{queueError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setQueueError(null)}
+                className="shrink-0 text-[#991B1B] hover:opacity-75"
+                aria-label="Dismiss error banner"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
           {queue.length === 0 ? (
             <div className="rw-card text-[13px] text-[#78716C]">
               Action Queue is empty. Run an AI Review or Bundled Digest from Overview to queue a draft for human approval.
@@ -874,9 +896,11 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
                         className={
                           item.status === "approved"
                             ? "rw-badge rw-badge-success"
-                            : item.status === "dismissed"
-                              ? "rw-badge"
-                              : "rw-badge rw-badge-accent"
+                            : item.status === "failed"
+                              ? "rw-badge rw-badge-danger"
+                              : item.status === "dismissed"
+                                ? "rw-badge"
+                                : "rw-badge rw-badge-accent"
                         }
                       >
                         {item.status.replace("_", " ")}
@@ -897,7 +921,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
                     </p>
                   </div>
 
-                  {item.status === "pending_approval" && (
+                  {(item.status === "pending_approval" || item.status === "failed") && (
                     <div className="flex items-center gap-2">
                       <button
                         type="button"
@@ -905,10 +929,16 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
                         disabled={busyId === `app:${item.id}`}
                         className="rw-btn-primary"
                       >
-                        <Check className="h-3.5 w-3.5" />
+                        {item.status === "failed" ? (
+                          <RefreshCw className="h-3.5 w-3.5" />
+                        ) : (
+                          <Check className="h-3.5 w-3.5" />
+                        )}
                         {busyId === `app:${item.id}`
                           ? "Sending…"
-                          : "Approve & Send (Email MCP)"}
+                          : item.status === "failed"
+                            ? "Retry Send"
+                            : "Approve & Send (Email MCP)"}
                       </button>
                       <button
                         type="button"
@@ -927,7 +957,16 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
                   {item.draft_body}
                 </pre>
 
-                {item.outcome_note && (
+                {item.status === "failed" && (item.error_message || item.outcome_note) && (
+                  <div className="flex items-start gap-2 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-3.5 py-2.5 text-[12px] text-[#991B1B]">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      Send failed: {item.error_message || item.outcome_note}
+                    </span>
+                  </div>
+                )}
+
+                {item.status !== "failed" && item.outcome_note && (
                   <p className="text-[12px] text-[#78716C]">Outcome: {item.outcome_note}</p>
                 )}
               </div>
