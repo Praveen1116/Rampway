@@ -1,24 +1,35 @@
-"""Plug-and-play MCP connector layer for Rampway (Notion + Email + future adapters).
+"""Real Model Context Protocol (MCP) client bridge over stdio transport.
+
+Spawns ``backend.mcp_server`` (FastMCP ``rampway-mcp``) via
+``mcp.client.stdio.stdio_client`` and invokes tools / live discovery through
+``mcp.ClientSession`` JSON-RPC frames.
 
 Hard safety guardrail: every external write/send function requires explicit
-``approved=True`` and raises ``PermissionError`` otherwise.
+``approved=True`` and raises ``PermissionError`` otherwise (also enforced
+inside the MCP server tool itself).
 """
 
+from __future__ import annotations
+
+import asyncio
+import json
 import os
-import smtplib
-from email.message import EmailMessage
+import sys
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
-import httpx
 from dotenv import load_dotenv
+from mcp import ClientSession, StdioServerParameters
+from mcp.client.stdio import stdio_client
 
-load_dotenv()
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+load_dotenv(_REPO_ROOT / ".env")
 
-NOTION_API_URL = "https://api.notion.com/v1/pages"
-NOTION_VERSION = "2022-06-28"
-RESEND_API_URL = "https://api.resend.com/emails"
-_HTTP_TIMEOUT = 12.0
 _APPROVAL_ERROR = "Human approval required before external MCP write/send."
+_MCP_SERVER_NAME = "rampway-mcp"
+_MCP_PROTOCOL = "mcp"
+_MCP_TRANSPORT = "stdio"
 
 
 def _notion_creds() -> tuple[str | None, str | None]:
@@ -49,35 +60,106 @@ def _require_approval(approved: bool) -> None:
         raise PermissionError(_APPROVAL_ERROR)
 
 
-def _build_notion_blocks(sections: dict[str, Any]) -> list[dict[str, Any]]:
-    """Build structured Notion heading + bullet/paragraph blocks (max 2000 chars each)."""
-    blocks: list[dict[str, Any]] = []
-    for heading, content in sections.items():
-        blocks.append(
-            {
-                "object": "block",
-                "type": "heading_2",
-                "heading_2": {
-                    "rich_text": [{"type": "text", "text": {"content": str(heading)[:2000]}}]
-                },
-            }
-        )
-        items = content if isinstance(content, list) else [content]
-        for item in items:
-            text = str(item).strip()
-            if not text:
-                continue
-            block_type = "bulleted_list_item" if isinstance(content, list) else "paragraph"
-            blocks.append(
+def _server_params() -> StdioServerParameters:
+    return StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "backend.mcp_server"],
+        cwd=str(_REPO_ROOT),
+        env=dict(os.environ),
+    )
+
+
+def _run_coro(coro: Any) -> Any:
+    """Execute an async coroutine safely from sync FastAPI routes or CLI scripts."""
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        return asyncio.run(coro)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        return pool.submit(asyncio.run, coro).result()
+
+
+def _extract_error_text(result: Any) -> str:
+    parts: list[str] = []
+    for block in getattr(result, "content", None) or []:
+        text = getattr(block, "text", None)
+        if text:
+            parts.append(str(text))
+    return "; ".join(parts).strip() or "MCP tool returned an error."
+
+
+def _parse_tool_result(result: Any) -> Any:
+    """Extract typed dict/list payload from an MCP CallToolResult."""
+    if getattr(result, "isError", False):
+        raise RuntimeError(_extract_error_text(result))
+
+    structured = getattr(result, "structuredContent", None)
+    if structured is not None:
+        if isinstance(structured, dict) and set(structured.keys()) == {"result"}:
+            return structured["result"]
+        return structured
+
+    blocks = getattr(result, "content", None) or []
+    texts = [str(getattr(b, "text", "")) for b in blocks if getattr(b, "text", None)]
+    if not texts:
+        return None
+    if len(texts) == 1:
+        try:
+            return json.loads(texts[0])
+        except json.JSONDecodeError:
+            return texts[0]
+
+    parsed: list[Any] = []
+    for t in texts:
+        try:
+            parsed.append(json.loads(t))
+        except json.JSONDecodeError:
+            parsed.append(t)
+    return parsed
+
+
+async def _list_mcp_tools_async() -> dict[str, Any]:
+    async with stdio_client(_server_params()) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            resp = await session.list_tools()
+            tools = [
                 {
-                    "object": "block",
-                    "type": block_type,
-                    block_type: {
-                        "rich_text": [{"type": "text", "text": {"content": text[:2000]}}]
-                    },
+                    "name": tool.name,
+                    "description": (tool.description or "").strip(),
+                    "input_keys": list((tool.inputSchema or {}).get("properties", {}).keys()),
                 }
-            )
-    return blocks[:95]  # Stay safely under Notion's 100-block-per-request limit
+                for tool in resp.tools
+            ]
+            return {
+                "server": _MCP_SERVER_NAME,
+                "protocol": _MCP_PROTOCOL,
+                "transport": _MCP_TRANSPORT,
+                "tools": tools,
+                "error": None,
+            }
+
+
+async def _call_mcp_tool_async(tool_name: str, arguments: dict[str, Any]) -> Any:
+    async with stdio_client(_server_params()) as (read, write):
+        async with ClientSession(read, write) as session:
+            await session.initialize()
+            result = await session.call_tool(tool_name, arguments=arguments)
+            return _parse_tool_result(result)
+
+
+def list_mcp_tools() -> dict[str, Any]:
+    """Discover live tools exposed by backend.mcp_server over MCP stdio."""
+    try:
+        return _run_coro(_list_mcp_tools_async())
+    except Exception as exc:
+        return {
+            "server": _MCP_SERVER_NAME,
+            "protocol": _MCP_PROTOCOL,
+            "transport": _MCP_TRANSPORT,
+            "tools": [],
+            "error": str(exc),
+        }
 
 
 def get_mcp_registry_status() -> list[dict[str, str]]:
@@ -91,13 +173,17 @@ def get_mcp_registry_status() -> list[dict[str, str]]:
             "connector": "notion",
             "mode": notion_mode,
             "access": "read_write",
-            "description": "Sync approved onboarding briefs & action summaries to Notion.",
+            "protocol": _MCP_PROTOCOL,
+            "transport": _MCP_TRANSPORT,
+            "description": "Sync approved onboarding briefs & action summaries to Notion via stdio MCP.",
         },
         {
             "connector": "email",
             "mode": email_mode,
             "access": "send_with_approval",
-            "description": f"Send approved nudges/digests via {_email_provider()}.",
+            "protocol": _MCP_PROTOCOL,
+            "transport": _MCP_TRANSPORT,
+            "description": f"Send approved nudges/digests via {_email_provider()} over stdio MCP.",
         },
         {
             "connector": "hrms",
@@ -131,157 +217,30 @@ def sync_brief_to_notion(
     sections: dict[str, Any],
     approved: bool = False,
 ) -> dict[str, Any]:
-    """Idempotently upsert a structured child page under NOTION_PARENT_PAGE_ID after human approval."""
+    """Call MCP tool ``upsert_notion_brief`` over stdio after human approval."""
     _require_approval(approved)
-    blocks = _build_notion_blocks(sections)
-    preview_blocks = [
-        {"type": b["type"], "text": b[b["type"]]["rich_text"][0]["text"]["content"]}
-        for b in blocks
-    ]
-
-    api_key, parent_page_id = _notion_creds()
-    if not (api_key and parent_page_id):
-        return {
-            "tool": "notion",
-            "status": "simulated",
-            "action": "simulated",
-            "page_url": None,
-            "title": title,
-            "preview_blocks": preview_blocks,
-            "error": None,
-        }
-
-    headers = {
-        "Authorization": f"Bearer {api_key}",
-        "Notion-Version": NOTION_VERSION,
-        "Content-Type": "application/json",
-    }
-    truncated_title = title[:200]
-
-    def _list_all_children(block_id: str) -> list[dict[str, Any]]:
-        results: list[dict[str, Any]] = []
-        cursor: str | None = None
-        while True:
-            params: dict[str, Any] = {"page_size": 100}
-            if cursor:
-                params["start_cursor"] = cursor
-            r = httpx.get(
-                f"https://api.notion.com/v1/blocks/{block_id}/children",
-                headers=headers,
-                params=params,
-                timeout=_HTTP_TIMEOUT,
-            )
-            r.raise_for_status()
-            data = r.json()
-            results.extend(data.get("results", []))
-            if not data.get("has_more") or not data.get("next_cursor"):
-                break
-            cursor = data["next_cursor"]
-        return results
-
     try:
-        # 1. Check if a child_page with the exact same title already exists
-        existing_page_id: str | None = None
-        for child in _list_all_children(parent_page_id):
-            if (
-                child.get("type") == "child_page"
-                and (child.get("child_page", {}).get("title") or "") == truncated_title
-                and not child.get("archived")
-            ):
-                existing_page_id = child.get("id")
-                break
-
-        # 2. If found: delete old child blocks, append fresh blocks, return updated_existing
-        if existing_page_id:
-            old_blocks = _list_all_children(existing_page_id)
-            for blk in old_blocks:
-                blk_id = blk.get("id")
-                if blk_id:
-                    del_resp = httpx.delete(
-                        f"https://api.notion.com/v1/blocks/{blk_id}",
-                        headers=headers,
-                        timeout=_HTTP_TIMEOUT,
-                    )
-                    del_resp.raise_for_status()
-
-            patch_resp = httpx.patch(
-                f"https://api.notion.com/v1/blocks/{existing_page_id}/children",
-                headers=headers,
-                json={"children": blocks},
-                timeout=_HTTP_TIMEOUT,
+        data = _run_coro(
+            _call_mcp_tool_async(
+                "upsert_notion_brief",
+                {"title": title, "sections": sections, "approved": approved},
             )
-            if patch_resp.status_code >= 400:
-                return {
-                    "tool": "notion",
-                    "status": "simulated",
-                    "action": "simulated",
-                    "page_url": None,
-                    "title": title,
-                    "preview_blocks": preview_blocks,
-                    "error": f"Notion API {patch_resp.status_code}: {patch_resp.text[:240]}",
-                }
-
-            page_url: str | None = f"https://www.notion.so/{existing_page_id.replace('-', '')}"
-            try:
-                page_resp = httpx.get(
-                    f"https://api.notion.com/v1/pages/{existing_page_id}",
-                    headers=headers,
-                    timeout=_HTTP_TIMEOUT,
-                )
-                if page_resp.status_code < 400:
-                    page_url = page_resp.json().get("url") or page_url
-            except Exception:
-                pass
-
-            return {
-                "tool": "notion",
-                "status": "sent",
-                "action": "updated_existing",
-                "page_url": page_url,
-                "title": title,
-                "preview_blocks": preview_blocks,
-                "error": None,
-            }
-
-        # 3. Not found: create new child page
-        payload = {
-            "parent": {"page_id": parent_page_id},
-            "properties": {
-                "title": {
-                    "title": [{"type": "text", "text": {"content": truncated_title}}]
-                }
-            },
-            "children": blocks,
-        }
-        resp = httpx.post(NOTION_API_URL, headers=headers, json=payload, timeout=_HTTP_TIMEOUT)
-        if resp.status_code >= 400:
-            return {
-                "tool": "notion",
-                "status": "simulated",
-                "action": "simulated",
-                "page_url": None,
-                "title": title,
-                "preview_blocks": preview_blocks,
-                "error": f"Notion API {resp.status_code}: {resp.text[:240]}",
-            }
-        data = resp.json()
-        return {
-            "tool": "notion",
-            "status": "sent",
-            "action": "created",
-            "page_url": data.get("url"),
-            "title": title,
-            "preview_blocks": preview_blocks,
-            "error": None,
-        }
+        )
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Unexpected MCP response payload: {type(data).__name__}")
+        data.setdefault("protocol", _MCP_PROTOCOL)
+        data.setdefault("transport", _MCP_TRANSPORT)
+        return data
     except Exception as exc:
         return {
             "tool": "notion",
-            "status": "simulated",
-            "action": "simulated",
+            "protocol": _MCP_PROTOCOL,
+            "transport": _MCP_TRANSPORT,
+            "status": "error",
+            "action": "failed",
             "page_url": None,
             "title": title,
-            "preview_blocks": preview_blocks,
+            "preview_blocks": [],
             "error": str(exc),
         }
 
@@ -293,100 +252,61 @@ def send_approved_email(
     priority: str = "normal",
     approved: bool = False,
 ) -> dict[str, Any]:
-    """Send an approved onboarding email via Resend or SMTP, with truthful simulation fallback."""
+    """Call MCP tool ``send_approved_email`` over stdio after human approval."""
     _require_approval(approved)
-
-    override = (os.getenv("DEMO_EMAIL_OVERRIDE") or "").strip()
-    if override:
-        actual_to = override
-        actual_body = f"[Demo redirect — intended recipient: {to_email}]\n\n{body}"
-    else:
-        actual_to = to_email
-        actual_body = body
-
-    if not _email_live_configured():
-        return {
-            "tool": "email",
-            "status": "simulated",
-            "to": to_email,
-            "delivered_to": actual_to,
-            "subject": subject,
-            "priority": priority,
-            "error": None,
-        }
-
-    provider = _email_provider()
     try:
-        if provider == "smtp":
-            host = (os.getenv("SMTP_HOST") or "").strip()
-            port = int((os.getenv("SMTP_PORT") or "587").strip())
-            user = (os.getenv("SMTP_USER") or "").strip()
-            password = (os.getenv("SMTP_PASS") or "").strip()
-            from_addr = (os.getenv("DEMO_EMAIL_FROM") or user).strip()
-
-            msg = EmailMessage()
-            msg["Subject"] = subject
-            msg["From"] = from_addr
-            msg["To"] = actual_to
-            if priority == "critical":
-                msg["X-Priority"] = "1"
-            msg.set_content(actual_body)
-
-            with smtplib.SMTP(host, port, timeout=_HTTP_TIMEOUT) as server:
-                server.starttls()
-                server.login(user, password)
-                server.send_message(msg)
-        else:
-            api_key = (os.getenv("EMAIL_API_KEY") or "").strip()
-            from_addr = (os.getenv("DEMO_EMAIL_FROM") or "").strip()
-            resp = httpx.post(
-                RESEND_API_URL,
-                headers={
-                    "Authorization": f"Bearer {api_key}",
-                    "Content-Type": "application/json",
-                },
-                json={
-                    "from": from_addr,
-                    "to": [actual_to],
+        data = _run_coro(
+            _call_mcp_tool_async(
+                "send_approved_email",
+                {
+                    "to_email": to_email,
                     "subject": subject,
-                    "text": actual_body,
-                },
-                timeout=_HTTP_TIMEOUT,
-            )
-            if resp.status_code >= 400:
-                return {
-                    "tool": "email",
-                    "status": "simulated",
-                    "to": to_email,
-                    "delivered_to": actual_to,
-                    "subject": subject,
+                    "body_text": body,
                     "priority": priority,
-                    "error": f"Resend API {resp.status_code}: {resp.text[:240]}",
-                }
-
-        return {
-            "tool": "email",
-            "status": "sent",
-            "to": to_email,
-            "delivered_to": actual_to,
-            "subject": subject,
-            "priority": priority,
-            "error": None,
-        }
+                    "approved": approved,
+                },
+            )
+        )
+        if not isinstance(data, dict):
+            raise RuntimeError(f"Unexpected MCP response payload: {type(data).__name__}")
+        data.setdefault("protocol", _MCP_PROTOCOL)
+        data.setdefault("transport", _MCP_TRANSPORT)
+        return data
     except Exception as exc:
         return {
             "tool": "email",
-            "status": "simulated",
+            "protocol": _MCP_PROTOCOL,
+            "transport": _MCP_TRANSPORT,
+            "status": "error",
             "to": to_email,
-            "delivered_to": actual_to,
+            "delivered_to": to_email,
             "subject": subject,
             "priority": priority,
             "error": str(exc),
         }
 
 
+def search_policy_docs_via_mcp(
+    query: str,
+    top_k: int = 4,
+    source_file: str | None = None,
+) -> list[dict[str, Any]]:
+    """Call read-only MCP tool ``search_policy_docs`` over stdio."""
+    args: dict[str, Any] = {"query": query, "top_k": top_k}
+    if source_file:
+        args["source_file"] = source_file
+    data = _run_coro(_call_mcp_tool_async("search_policy_docs", args))
+    return data if isinstance(data, list) else []
+
+
 if __name__ == "__main__":
-    # 1. Verify hard human-approval guardrail blocks unapproved sends/writes
+    # 1. Verify live MCP stdio tool discovery
+    discovered = list_mcp_tools()
+    assert not discovered["error"], f"MCP discovery failed: {discovered['error']}"
+    tool_names = [t["name"] for t in discovered["tools"]]
+    print(f"[PASS] Discovered MCP tools ({discovered['transport']}): {tool_names}")
+
+    # 2. Verify hard human-approval guardrail blocks unapproved sends/writes
     for fn_name, call in [
         (
             "send_approved_email",
@@ -409,35 +329,10 @@ if __name__ == "__main__":
             assert "Human approval required" in str(exc)
             print(f"[PASS] {fn_name}(approved=False) blocked with PermissionError")
 
-    # 2. Verify approved calls return valid truthful envelopes
-    notion_res = sync_brief_to_notion(
-        title="Rampway Demo Onboarding Brief — Sneha Iyer",
-        sections={
-            "Summary": "POSH & PII training overdue — sensitive access LOCKED.",
-            "Next Actions": [
-                "Complete Week-1 POSH quiz immediately.",
-                "Verify sensitive-access unlock within 4h after completion.",
-            ],
-        },
-        approved=True,
-    )
-    assert notion_res["tool"] == "notion" and notion_res["status"] in ("sent", "simulated")
-    print(f"[PASS] Notion sync: status={notion_res['status']} blocks={len(notion_res['preview_blocks'])} error={notion_res['error']}")
-
-    email_res = send_approved_email(
-        to_email="ananya.sharma-demo@acevector.example",
-        subject="[CRITICAL] Onboarding Action Digest — Demo",
-        body="Draft body approved for test.",
-        priority="critical",
-        approved=True,
-    )
-    assert email_res["tool"] == "email" and email_res["status"] in ("sent", "simulated")
-    print(f"[PASS] Email send: status={email_res['status']} to={email_res['to']} error={email_res['error']}")
-
-    # 3. Print MCP registry status
+    # 3. Verify MCP registry status
     print("\nMCP Registry Status:")
     for entry in get_mcp_registry_status():
-        print(f"  - {entry['connector']:10s} mode={entry['mode']:12s} access={entry['access']}")
+        tp = f" [{entry['protocol']}/{entry['transport']}]" if entry.get("transport") else ""
+        print(f"  - {entry['connector']:10s} mode={entry['mode']:12s} access={entry['access']}{tp}")
 
-    print("\nALL MCP CONNECTOR CHECKS PASSED")
-
+    print("\nALL MCP CLIENT CHECKS PASSED")

@@ -257,7 +257,7 @@ export interface ActionQueueItem {
 
 export interface NotionSyncResult {
   tool: "notion";
-  status: "sent" | "simulated";
+  status: "sent" | "simulated" | "error";
   page_url: string | null;
   title: string;
   preview_blocks: Array<{ type: string; text: string }>;
@@ -268,7 +268,23 @@ export interface MCPConnector {
   connector: string;
   mode: "live" | "simulated" | "plugin_ready";
   access: string;
+  protocol?: string;
+  transport?: string;
   description: string;
+}
+
+export interface MCPTool {
+  name: string;
+  description: string;
+  input_keys: string[];
+}
+
+export interface MCPToolsResponse {
+  server: string;
+  protocol: string;
+  transport: string;
+  tools: MCPTool[];
+  error: string | null;
 }
 
 export interface PolicyDoc {

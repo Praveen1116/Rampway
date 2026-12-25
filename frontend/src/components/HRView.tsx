@@ -35,6 +35,7 @@ import type {
   Employee,
   HROverview,
   MCPConnector,
+  MCPToolsResponse,
   NotionSyncResult,
   Phase,
   Pillar,
@@ -164,6 +165,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
   const [policies, setPolicies] = useState<PolicyDoc[]>([]);
   const [connectors, setConnectors] = useState<MCPConnector[]>([]);
+  const [mcpTools, setMcpTools] = useState<MCPToolsResponse | null>(null);
   const [allUsers, setAllUsers] = useState<Employee[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -200,11 +202,18 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
   const loadAll = async () => {
     setLoading(true);
     try {
-      const [ov, q, logs, mcp, users, pols] = await Promise.all([
+      const [ov, q, logs, mcp, toolsRes, users, pols] = await Promise.all([
         api.getHROverview(currentUser.id),
         api.getActionQueue(currentUser.id),
         api.getAuditLogs(currentUser.id),
         api.getMCPStatus(),
+        api.getMCPTools().catch((err) => ({
+          server: "rampway-mcp",
+          protocol: "mcp",
+          transport: "stdio",
+          tools: [],
+          error: err instanceof Error ? err.message : "Failed to discover MCP tools",
+        })),
         api.getDemoUsers(),
         api.getPolicies(currentUser.id),
       ]);
@@ -212,6 +221,7 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
       setQueue(q);
       setAuditLogs(logs);
       setConnectors(mcp);
+      setMcpTools(toolsRes);
       setAllUsers(users);
       setPolicies(pols);
     } catch (err) {
@@ -1131,38 +1141,113 @@ export function HRView({ currentUser, onToast, onDataChanged, tabRequest }: HRVi
 
       {/* === TAB: MCP HUB === */}
       {tab === "mcp" && (
-        <section className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
-          {connectors.map((c) => {
-            const Icon = CONNECTOR_ICONS[c.connector] || GitBranch;
-            const badgeClass =
-              c.mode === "live"
-                ? "rw-badge rw-badge-success"
-                : c.mode === "simulated"
-                  ? "rw-badge rw-badge-warning"
-                  : "rw-badge";
-            const modeLabel =
-              c.mode === "plugin_ready" ? "Plugin Ready" : c.mode;
-            return (
-              <div key={c.connector} className="rw-card space-y-3">
-                <div className="flex items-start justify-between gap-2">
-                  <div className="flex items-center gap-2.5">
-                    <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#E7E5E4] bg-[#FAFAF9]">
-                      <Icon className="h-4 w-4 text-[#1C1917]" />
-                    </div>
-                    <div>
-                      <div className="text-[14px] font-semibold text-[#1C1917]">
-                        {formatLabel(c.connector)}
+        <div className="space-y-6">
+          <section className="rw-card !p-0 overflow-hidden">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E7E5E4] px-6 pt-6 pb-4">
+              <div>
+                <h2 className="text-[15px] font-semibold text-[#1C1917]">
+                  Live Discovered MCP Tools
+                </h2>
+                <p className="text-[12px] text-[#78716C]">
+                  Discovered live from{" "}
+                  <span className="font-mono text-[#57534E]">
+                    {mcpTools?.server || "rampway-mcp"}
+                  </span>{" "}
+                  via official Python MCP{" "}
+                  <span className="font-mono text-[#57534E]">ClientSession</span>.
+                </p>
+              </div>
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="rw-badge font-mono">
+                  protocol: {mcpTools?.protocol || "mcp"}
+                </span>
+                <span className="rw-badge font-mono">
+                  transport: {mcpTools?.transport || "stdio"}
+                </span>
+                <span className="rw-badge rw-badge-success rw-tabular">
+                  {mcpTools?.tools.length ?? 0} tools
+                </span>
+              </div>
+            </div>
+
+            {mcpTools?.error ? (
+              <div className="px-6 py-4">
+                <div className="rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-2.5 text-[12.5px] font-medium text-[#991B1B]">
+                  Tool discovery error: {mcpTools.error}
+                </div>
+              </div>
+            ) : (
+              <div className="divide-y divide-[#E7E5E4]">
+                {(mcpTools?.tools ?? []).map((tool) => (
+                  <div
+                    key={tool.name}
+                    className="flex flex-col gap-2 px-6 py-4 sm:flex-row sm:items-start sm:justify-between"
+                  >
+                    <div className="space-y-1">
+                      <div className="font-mono text-[13px] font-semibold text-[#1C1917]">
+                        {tool.name}
                       </div>
-                      <div className="text-[11px] font-mono text-[#78716C]">{c.access}</div>
+                      <p className="max-w-2xl text-[12.5px] text-[#57534E]">
+                        {tool.description.split("\n")[0]}
+                      </p>
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 sm:justify-end">
+                      {tool.input_keys.map((key) => (
+                        <span
+                          key={key}
+                          className="rounded border border-[#E7E5E4] bg-[#FAFAF9] px-2 py-0.5 font-mono text-[11px] text-[#57534E]"
+                        >
+                          {key}
+                        </span>
+                      ))}
                     </div>
                   </div>
-                  <span className={badgeClass}>{modeLabel}</span>
-                </div>
-                <p className="text-[12.5px] text-[#57534E]">{c.description}</p>
+                ))}
+                {(!mcpTools || mcpTools.tools.length === 0) && (
+                  <div className="px-6 py-6 text-center text-[12.5px] text-[#78716C]">
+                    No MCP tools discovered yet.
+                  </div>
+                )}
               </div>
-            );
-          })}
-        </section>
+            )}
+          </section>
+
+          <section className="grid grid-cols-1 gap-4 md:grid-cols-2 lg:grid-cols-3">
+            {connectors.map((c) => {
+              const Icon = CONNECTOR_ICONS[c.connector] || GitBranch;
+              const badgeClass =
+                c.mode === "live"
+                  ? "rw-badge rw-badge-success"
+                  : c.mode === "simulated"
+                    ? "rw-badge rw-badge-warning"
+                    : "rw-badge";
+              const modeLabel =
+                c.mode === "plugin_ready" ? "Plugin Ready" : c.mode;
+              return (
+                <div key={c.connector} className="rw-card space-y-3">
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-2.5">
+                      <div className="flex h-9 w-9 items-center justify-center rounded-lg border border-[#E7E5E4] bg-[#FAFAF9]">
+                        <Icon className="h-4 w-4 text-[#1C1917]" />
+                      </div>
+                      <div>
+                        <div className="text-[14px] font-semibold text-[#1C1917]">
+                          {formatLabel(c.connector)}
+                        </div>
+                        <div className="text-[11px] font-mono text-[#78716C]">
+                          {c.access}
+                          {c.transport ? ` · ${c.transport}` : ""}
+                        </div>
+                      </div>
+                    </div>
+                    <span className={badgeClass}>{modeLabel}</span>
+                  </div>
+                  <p className="text-[12.5px] text-[#57534E]">{c.description}</p>
+                </div>
+              );
+            })}
+          </section>
+        </div>
       )}
 
       {/* === TAB: JOURNEY BUILDER === */}

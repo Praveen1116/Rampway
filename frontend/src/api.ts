@@ -10,6 +10,7 @@ import type {
   EmployeeSummary,
   HROverview,
   MCPConnector,
+  MCPToolsResponse,
   NotionSyncResult,
   PolicyDoc,
   PolicyUploadResult,
@@ -176,6 +177,8 @@ export const api = {
   },
 
   getMCPStatus: () => apiFetch<MCPConnector[]>("/api/mcp/status"),
+
+  getMCPTools: () => apiFetch<MCPToolsResponse>("/api/mcp/tools"),
 
   getPolicies: (userId: string) =>
     apiFetch<PolicyDoc[]>("/api/hr/policies", { userId }),

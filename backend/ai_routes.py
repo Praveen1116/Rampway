@@ -15,6 +15,7 @@ from backend.db import get_db
 from backend.llm import call_groq_text
 from backend.mcp_clients import (
     get_mcp_registry_status,
+    list_mcp_tools,
     send_approved_email,
     sync_brief_to_notion,
 )
@@ -719,12 +720,32 @@ def approve_action(
         approved=True,
     )
 
+    if mcp_res.get("status") == "error" or mcp_res.get("error"):
+        err_detail = mcp_res.get("error") or "Email MCP tool returned an error."
+        item.outcome_note = f"mcp_status={mcp_res.get('status', 'error')} | error={err_detail}"
+        _append_audit(
+            db,
+            actor=user,
+            action="action_send_failed",
+            target_type="action_queue",
+            target_id=str(item.id),
+            pii_masked=True,
+            details={
+                "target_owner_id": item.target_owner_id,
+                "priority": item.priority,
+                "mcp_status": mcp_res.get("status", "error"),
+                "error": err_detail,
+            },
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Email MCP failed: {err_detail}. Action remains pending_approval.",
+        )
+
     item.status = "approved"
     item.resolved_at = utcnow()
-    note = f"mcp_status={mcp_res['status']}"
-    if mcp_res.get("error"):
-        note += f" | error={mcp_res['error']}"
-    item.outcome_note = note
+    item.outcome_note = f"mcp_status={mcp_res['status']}"
 
     _append_audit(
         db,
@@ -737,6 +758,7 @@ def approve_action(
             "target_owner_id": item.target_owner_id,
             "priority": item.priority,
             "mcp_status": mcp_res["status"],
+            "transport": mcp_res.get("transport", "stdio"),
         },
     )
     db.commit()
@@ -862,6 +884,28 @@ def sync_living_brief_to_notion(
 
     notion_res = sync_brief_to_notion(title=title, sections=sections, approved=True)
 
+    if notion_res.get("status") == "error" or notion_res.get("error"):
+        err_detail = notion_res.get("error") or "Notion MCP tool returned an error."
+        _append_audit(
+            db,
+            actor=user,
+            action="notion_brief_sync_failed",
+            target_type="employee",
+            target_id=emp.id,
+            pii_masked=True,
+            details={
+                "mcp_status": notion_res.get("status", "error"),
+                "title": title,
+                "error": err_detail,
+                "saved_note_count": len(manual_notes),
+            },
+        )
+        db.commit()
+        raise HTTPException(
+            status_code=status.HTTP_502_BAD_GATEWAY,
+            detail=f"Notion MCP failed: {err_detail}",
+        )
+
     _append_audit(
         db,
         actor=user,
@@ -871,6 +915,7 @@ def sync_living_brief_to_notion(
         pii_masked=True,
         details={
             "mcp_status": notion_res["status"],
+            "transport": notion_res.get("transport", "stdio"),
             "title": title,
             "saved_note_count": len(manual_notes),
         },
@@ -882,6 +927,11 @@ def sync_living_brief_to_notion(
 @ai_router.get("/mcp/status")
 def mcp_status() -> list[dict[str, str]]:
     return get_mcp_registry_status()
+
+
+@ai_router.get("/mcp/tools")
+def mcp_tools() -> dict[str, Any]:
+    return list_mcp_tools()
 
 
 _MAX_POLICY_PDF_BYTES = 10 * 1024 * 1024  # 10 MB
