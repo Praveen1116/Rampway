@@ -22,7 +22,12 @@ from backend.models import (
 from backend.schemas import (
     ActivityEventOut,
     AuditLogOut,
+    DSARActivityEventOut,
+    DSAREmployeeOut,
     DSARExportOut,
+    DSARMetricsOut,
+    DSARSurveyOut,
+    DSARTaskOut,
     DashboardOut,
     EmployeeOut,
     EmployeeSummaryOut,
@@ -705,7 +710,7 @@ def get_audit_logs(
     return [AuditLogOut.model_validate(l) for l in logs]
 
 
-@router.get("/employees/{employee_id}/my-data", response_model=DSARExportOut)
+@router.get("/employees/{employee_id}/my-data", response_model=DSARExportOut, response_model_exclude_none=False)
 def export_my_data(
     employee_id: str,
     user: Employee = Depends(get_current_user),
@@ -716,6 +721,8 @@ def export_my_data(
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found")
     _assert_can_view_employee(user, emp)
 
+    all_emps = {e.id: e for e in db.query(Employee).all()}
+    manager = all_emps.get(emp.manager_id) if emp.manager_id else None
     templates_by_key = {t.task_key: t for t in db.query(TaskTemplate).all()}
     emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
     surveys = db.query(Survey).filter_by(employee_id=emp.id).order_by(Survey.submitted_at.desc()).all()
@@ -723,11 +730,45 @@ def export_my_data(
         db.query(ActivityEvent)
         .filter(
             ActivityEvent.employee_id == emp.id,
-            ActivityEvent.event_type != "manual_note",
+            ActivityEvent.event_type.notin_(["manual_note", "negative_survey_escalated"]),
         )
         .order_by(ActivityEvent.created_at.desc())
         .all()
     )
+
+    today = get_demo_today(db)
+    raw_metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
+    raw_tasks = build_task_items(emp_tasks, templates_by_key, today=today)
+
+    clean_events: list[DSARActivityEventOut] = []
+    for e in events:
+        actor = all_emps.get(e.actor_id) if e.actor_id else None
+        parsed_meta: dict | None = None
+        if e.metadata_json:
+            try:
+                loaded = json.loads(e.metadata_json)
+                if isinstance(loaded, dict):
+                    cleaned = {
+                        k: v
+                        for k, v in loaded.items()
+                        if not (k.endswith("_id") or k.endswith("_ids"))
+                    }
+                    if cleaned:
+                        parsed_meta = cleaned
+            except json.JSONDecodeError:
+                parsed_meta = None
+
+        clean_events.append(
+            DSARActivityEventOut(
+                event_type=e.event_type,
+                title=e.title,
+                actor_name=actor.name if actor else None,
+                actor_role=actor.role_type if actor else None,
+                importance=e.importance,
+                created_at=e.created_at,
+                metadata=parsed_meta,
+            )
+        )
 
     _append_audit(
         db,
@@ -741,10 +782,60 @@ def export_my_data(
 
     return DSARExportOut(
         exported_at=datetime.now(timezone.utc),
-        employee=EmployeeOut.model_validate(emp),
-        metrics=compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=get_demo_today(db)),
-        tasks=build_task_items(emp_tasks, templates_by_key, today=get_demo_today(db)),
-        surveys=[SurveyOut.model_validate(s) for s in surveys],
-        activity_events=[ActivityEventOut.model_validate(e) for e in events],
+        employee=DSAREmployeeOut(
+            name=emp.name,
+            email=emp.email,
+            department=emp.department,
+            designation=emp.designation,
+            entity=emp.entity,
+            role_type=emp.role_type,
+            manager_name=manager.name if manager else None,
+            buddy_name=emp.buddy_name,
+            join_date=emp.join_date,
+            current_phase=emp.current_phase,
+        ),
+        metrics=DSARMetricsOut(
+            overall_progress_pct=raw_metrics.overall_progress_pct,
+            joiner_output_pct=raw_metrics.joiner_output_pct,
+            company_delivery_pct=raw_metrics.company_delivery_pct,
+            completed_tasks=raw_metrics.completed_tasks,
+            total_tasks=raw_metrics.total_tasks,
+            overdue_tasks=raw_metrics.overdue_tasks,
+            sensitive_access_status=raw_metrics.sensitive_access_status,
+            days_to_first_win=raw_metrics.days_to_first_win,
+            first_win_completed=raw_metrics.first_win_completed,
+            critical_path_blockers=raw_metrics.critical_path_blockers,
+        ),
+        tasks=[
+            DSARTaskOut(
+                task_key=t.task_key,
+                title=t.title,
+                description=t.description,
+                phase=t.phase,
+                timeline_label=t.timeline_label,
+                pillar=t.pillar,
+                owner_type=t.owner_type,
+                status=t.status,
+                due_date=t.due_date,
+                completed_at=t.completed_at,
+                feedback_note=t.feedback_note,
+                overdue_days=t.overdue_days,
+                is_blocked=t.is_blocked,
+                depends_on_key=t.depends_on_key,
+                is_compliance=t.is_compliance,
+                is_first_win=t.is_first_win,
+            )
+            for t in raw_tasks
+        ],
+        surveys=[
+            DSARSurveyOut(
+                survey_type=s.survey_type,
+                score=s.score,
+                comment=s.comment,
+                submitted_at=s.submitted_at,
+            )
+            for s in surveys
+        ],
+        activity_events=clean_events,
     )
 

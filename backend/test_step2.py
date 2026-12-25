@@ -157,7 +157,10 @@ def run() -> None:
         logs = client.get("/api/hr/audit-logs", headers={"x-demo-user-id": "hr_ananya"}).json()
         assert len(logs) >= 4
         dsar = client.get("/api/employees/emp_aarav/my-data", headers={"x-demo-user-id": "emp_aarav"}).json()
-        assert dsar["employee"]["id"] == "emp_aarav"
+        assert dsar["employee"]["name"] == "Aarav Mehta"
+        assert dsar["employee"]["manager_name"] == "Rahul Verma"
+        assert "id" not in dsar["employee"] and "manager_id" not in dsar["employee"]
+        assert "risk_signals" not in dsar["metrics"]
         print(
             f"[PASS] HR overview (avg_progress={ov['avg_progress_pct']}%, "
             f"process_debt={[d['task_key'] for d in ov['process_debt']]}), "

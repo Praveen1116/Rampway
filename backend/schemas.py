@@ -194,11 +194,73 @@ class HROverviewOut(BaseModel):
     joiners: list[EmployeeSummaryOut]
 
 
+class DSAREmployeeOut(BaseModel):
+    name: str
+    email: str
+    department: str
+    designation: str
+    entity: str
+    role_type: str
+    manager_name: Optional[str] = None
+    buddy_name: Optional[str] = None
+    join_date: date
+    current_phase: str
+
+
+class DSARMetricsOut(BaseModel):
+    overall_progress_pct: float
+    joiner_output_pct: float
+    company_delivery_pct: float
+    completed_tasks: int
+    total_tasks: int
+    overdue_tasks: int
+    sensitive_access_status: Literal["LOCKED", "UNLOCKED"]
+    days_to_first_win: Optional[int] = None
+    first_win_completed: bool
+    critical_path_blockers: list[BlockerOut]
+
+
+class DSARTaskOut(BaseModel):
+    task_key: str
+    title: str
+    description: str
+    phase: str
+    timeline_label: str
+    pillar: str
+    owner_type: str
+    status: str
+    due_date: date
+    completed_at: Optional[datetime] = None
+    feedback_note: Optional[str] = None
+    overdue_days: int = 0
+    is_blocked: bool = False
+    depends_on_key: Optional[str] = None
+    is_compliance: bool = False
+    is_first_win: bool = False
+
+
+class DSARSurveyOut(BaseModel):
+    survey_type: str
+    score: Optional[int] = None
+    comment: Optional[str] = None
+    submitted_at: datetime
+
+
+class DSARActivityEventOut(BaseModel):
+    event_type: str
+    title: str
+    actor_name: Optional[str] = None
+    actor_role: Optional[str] = None
+    importance: str
+    created_at: datetime
+    metadata: Optional[dict[str, Any]] = None
+
+
 class DSARExportOut(BaseModel):
     exported_at: datetime
-    employee: EmployeeOut
-    metrics: EmployeeMetricsOut
-    tasks: list[TaskItemOut]
-    surveys: list[SurveyOut]
-    activity_events: list[ActivityEventOut]
+    employee: DSAREmployeeOut
+    metrics: DSARMetricsOut
+    tasks: list[DSARTaskOut]
+    surveys: list[DSARSurveyOut]
+    activity_events: list[DSARActivityEventOut]
 
