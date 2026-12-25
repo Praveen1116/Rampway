@@ -232,6 +232,26 @@ def update_task(
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Joiners can only update joiner-owned tasks",
         )
+
+    # Hard dependency guard (all roles): block marking a task completed before its prerequisite
+    if payload.status == "completed" and tpl is not None and tpl.depends_on_key:
+        prereq_task = (
+            db.query(EmployeeTask)
+            .filter_by(employee_id=task.employee_id, task_key=tpl.depends_on_key)
+            .first()
+        )
+        if prereq_task is not None and prereq_task.status != "completed":
+            prereq_tpl = (
+                db.query(TaskTemplate)
+                .filter_by(task_key=tpl.depends_on_key)
+                .first()
+            )
+            prereq_title = prereq_tpl.title if prereq_tpl else tpl.depends_on_key
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail=f"Blocked by prerequisite task: {prereq_title}",
+            )
+
     old_status = task.status
     changes: dict[str, object] = {"task_key": task.task_key}
 

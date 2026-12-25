@@ -72,6 +72,7 @@ export function JoinerView({
   const [error, setError] = useState<string | null>(null);
   const [pillar, setPillar] = useState<"all" | Pillar>("all");
   const [updatingTaskId, setUpdatingTaskId] = useState<number | null>(null);
+  const [taskError, setTaskError] = useState<string | null>(null);
 
   // Survey state
   const [surveyType, setSurveyType] = useState<SurveyType>("day_30");
@@ -143,13 +144,15 @@ export function JoinerView({
   const handleStatusChange = async (task: TaskItem, nextStatus: TaskStatus) => {
     if (task.status === nextStatus) return;
     setUpdatingTaskId(task.id);
+    setTaskError(null);
     try {
       const updated = await api.patchTask(task.id, { status: nextStatus }, currentUser.id);
       setDashboard(updated);
       onDataChanged();
       onToast("success", `Updated "${task.title}" to ${nextStatus.replace("_", " ")}`);
     } catch (err) {
-      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Failed to update task";
+      const msg = err instanceof ApiError ? err.message : "Failed to update task";
+      setTaskError(msg);
       onToast("danger", msg);
     } finally {
       setUpdatingTaskId(null);
@@ -418,6 +421,23 @@ export function JoinerView({
             </div>
           </div>
 
+          {taskError && (
+            <div className="flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[12.5px] font-medium text-[#991B1B]">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{taskError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTaskError(null)}
+                className="shrink-0 text-[#991B1B] hover:opacity-75"
+                aria-label="Dismiss task error"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
           {PHASE_META.map((phase) => {
             const list = tasksByPhase[phase.key];
             if (list.length === 0) return null;
@@ -481,23 +501,35 @@ export function JoinerView({
                         )}
                       </div>
 
-                      <div className="flex shrink-0 items-center gap-2">
-                        <span className={STATUS_BADGE[task.status]}>
-                          {task.status === "completed" && <CheckCircle2 className="h-3 w-3" />}
-                          {task.status.replace("_", " ")}
-                        </span>
-                        {task.owner_type === "joiner" && (
-                          <select
-                            aria-label={`Status for ${task.title}`}
-                            value={task.status}
-                            disabled={updatingTaskId === task.id}
-                            onChange={(e) => handleStatusChange(task, e.target.value as TaskStatus)}
-                            className="rw-input py-1.5 text-[12px]"
-                          >
-                            <option value="not_started">Not Started</option>
-                            <option value="in_progress">In Progress</option>
-                            <option value="completed">Completed</option>
-                          </select>
+                      <div className="flex shrink-0 flex-col items-end gap-1">
+                        <div className="flex items-center gap-2">
+                          <span className={STATUS_BADGE[task.status]}>
+                            {task.status === "completed" && <CheckCircle2 className="h-3 w-3" />}
+                            {task.status.replace("_", " ")}
+                          </span>
+                          {task.owner_type === "joiner" && (
+                            <select
+                              aria-label={`Status for ${task.title}`}
+                              value={task.status}
+                              disabled={updatingTaskId === task.id}
+                              onChange={(e) => handleStatusChange(task, e.target.value as TaskStatus)}
+                              className="rw-input py-1.5 text-[12px]"
+                            >
+                              <option value="not_started">Not Started</option>
+                              <option value="in_progress">In Progress</option>
+                              <option
+                                value="completed"
+                                disabled={task.is_blocked && task.status !== "completed"}
+                              >
+                                Completed
+                              </option>
+                            </select>
+                          )}
+                        </div>
+                        {task.owner_type === "joiner" && task.is_blocked && task.status !== "completed" && task.depends_on_key && (
+                          <span className="max-w-[240px] text-right text-[11px] text-[#92400E]">
+                            Blocked until {taskTitleByKey.get(task.depends_on_key) ?? task.depends_on_key} is done
+                          </span>
                         )}
                       </div>
                     </li>

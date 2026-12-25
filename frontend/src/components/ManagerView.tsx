@@ -58,6 +58,7 @@ export function ManagerView({
   const [noteDrafts, setNoteDrafts] = useState<Record<number, string>>({});
   const [statusDrafts, setStatusDrafts] = useState<Record<number, TaskStatus>>({});
   const [savingTaskId, setSavingTaskId] = useState<number | null>(null);
+  const [taskError, setTaskError] = useState<string | null>(null);
 
   // AI review, nudge & notion sync state
   const [reviewingId, setReviewingId] = useState<string | null>(null);
@@ -174,8 +175,18 @@ export function ManagerView({
     [reportDashboards]
   );
 
+  const taskTitleByKey = useMemo(() => {
+    const map = new Map<string, string>();
+    if (!detail) return map;
+    for (const t of detail.tasks) {
+      map.set(t.task_key, t.title);
+    }
+    return map;
+  }, [detail]);
+
   const handleSaveTask = async (task: TaskItem) => {
     setSavingTaskId(task.id);
+    setTaskError(null);
     try {
       const updated = await api.patchTask(
         task.id,
@@ -190,7 +201,10 @@ export function ManagerView({
       onDataChanged();
       onToast("success", `Saved update for "${task.title}"`);
     } catch (err) {
-      const msg = err instanceof ApiError ? `${err.status}: ${err.message}` : "Task update failed";
+      const msg = err instanceof ApiError ? err.message : "Task update failed";
+      setTaskError(msg);
+      // Revert draft status to actual saved status on error (e.g., 409 dependency block)
+      setStatusDrafts((prev) => ({ ...prev, [task.id]: task.status }));
       onToast("danger", msg);
     } finally {
       setSavingTaskId(null);
@@ -577,6 +591,23 @@ export function ManagerView({
             {detailLoading && <span className="text-[12px] text-[#78716C]">Refreshing…</span>}
           </div>
 
+          {taskError && (
+            <div className="mx-6 mt-4 flex items-start justify-between gap-3 rounded-lg border border-[#FECACA] bg-[#FEF2F2] px-4 py-3 text-[12.5px] font-medium text-[#991B1B]">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0" />
+                <span>{taskError}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTaskError(null)}
+                className="shrink-0 text-[#991B1B] hover:opacity-75"
+                aria-label="Dismiss task error"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
           {managerTasks.length === 0 ? (
             <div className="px-6 py-6 text-[13px] text-[#78716C]">
               No pending manager-owned or overdue tasks.
@@ -616,7 +647,12 @@ export function ManagerView({
                     >
                       <option value="not_started">Not Started</option>
                       <option value="in_progress">In Progress</option>
-                      <option value="completed">Completed</option>
+                      <option
+                        value="completed"
+                        disabled={task.is_blocked && task.status !== "completed"}
+                      >
+                        Completed
+                      </option>
                     </select>
                     <input
                       type="text"
@@ -636,6 +672,11 @@ export function ManagerView({
                       {savingTaskId === task.id ? "Saving…" : "Save Update"}
                     </button>
                   </div>
+                  {task.is_blocked && task.status !== "completed" && task.depends_on_key && (
+                    <p className="text-[11.5px] text-[#92400E]">
+                      Blocked until {taskTitleByKey.get(task.depends_on_key) ?? task.depends_on_key} is done
+                    </p>
+                  )}
                 </li>
               ))}
             </ul>
