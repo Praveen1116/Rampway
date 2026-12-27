@@ -76,6 +76,7 @@ def compute_employee_metrics(
     templates_by_key: dict[str, TaskTemplate],
     surveys: list[Survey],
     today: Optional[date] = None,
+    include_survey_penalty: bool = True,
 ) -> EmployeeMetricsOut:
     today = today or date.today()
     total = len(tasks)
@@ -194,13 +195,14 @@ def compute_employee_metrics(
             f"Company delivery lagging joiner output ({joiner_pct}% vs {company_pct}%) (+6 risk)"
         )
 
-    for s in surveys:
-        if s.score <= 2:
-            risk += 20
-            signals.append(f"Low {s.survey_type} survey score ({s.score}/5) (+20 risk)")
-        elif s.score == 3:
-            risk += 8
-            signals.append(f"Neutral {s.survey_type} survey score ({s.score}/5) (+8 risk)")
+    if include_survey_penalty:
+        for s in surveys:
+            if s.score <= 2:
+                risk += 20
+                signals.append(f"Low {s.survey_type} survey score ({s.score}/5) (+20 risk)")
+            elif s.score == 3:
+                risk += 8
+                signals.append(f"Neutral {s.survey_type} survey score ({s.score}/5) (+8 risk)")
 
     health_score = max(0, min(100, 100 - risk))
 

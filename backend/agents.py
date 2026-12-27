@@ -261,16 +261,17 @@ class SurveySignalAgent(Executor):
         process_debt = payload["process_debt"]
         emp_id = payload["employee"]["id"]
 
-        negative_surveys = [s for s in surveys if s["score"] <= 2]
+        viewer_role = payload.get("viewer_role", "hr")
+        is_manager = viewer_role == "manager"
+        negative_surveys = [] if is_manager else [s for s in surveys if s["score"] is not None and s["score"] <= 2]
         signals: list[str] = []
 
-        viewer_role = payload.get("viewer_role", "hr")
         for s in surveys:
-            label = "NEGATIVE" if s["score"] <= 2 else ("NEUTRAL" if s["score"] == 3 else "POSITIVE")
-            if s["score"] <= 2 and viewer_role == "manager":
+            if is_manager:
                 survey_label = "Day-30" if s["survey_type"] == "day_30" else "Day-90"
-                signals.append(f"Confidential {survey_label} feedback escalated to HR (under HR review)")
+                signals.append(f"{survey_label} survey: Submitted (HR-confidential)")
             else:
+                label = "NEGATIVE" if s["score"] <= 2 else ("NEUTRAL" if s["score"] == 3 else "POSITIVE")
                 comment = (s.get("comment") or "").strip()
                 signals.append(f"{s['survey_type']} survey {label} ({s['score']}/5): {comment or 'no comment'}")
 
@@ -280,7 +281,11 @@ class SurveySignalAgent(Executor):
                 f"Repeat bottleneck (process debt): '{d['title']}' pending across {d['affected_joiner_count']} joiners"
             )
 
-        summary = f"surveys={len(surveys)}, negative={len(negative_surveys)}, process_debt_hits={len(emp_debt)}"
+        summary = (
+            f"surveys={len(surveys)} (HR-confidential), process_debt_hits={len(emp_debt)}"
+            if is_manager
+            else f"surveys={len(surveys)}, negative={len(negative_surveys)}, process_debt_hits={len(emp_debt)}"
+        )
         latency_ms = int((time.perf_counter() - t0) * 1000)
         await ctx.send_message(
             {
@@ -386,7 +391,8 @@ class SynthesisActionAgent(Executor):
             + surv.get("signals", [])
         )
         compliance_overdue = bool(comp.get("compliance_overdue"))
-        negative_survey = bool(surv.get("negative_survey"))
+        is_manager = self._payload.get("viewer_role", "hr") == "manager"
+        negative_survey = False if is_manager else bool(surv.get("negative_survey"))
         primary_owner = dep.get("primary_blocker_owner", "none")
 
         if compliance_overdue:
@@ -593,7 +599,15 @@ def _build_review_payload(
     )
 
     today = get_demo_today(db_session)
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
+    is_manager = viewer_role == "manager"
+    metrics = compute_employee_metrics(
+        emp,
+        emp_tasks,
+        templates_by_key,
+        surveys,
+        today=today,
+        include_survey_penalty=not is_manager,
+    )
     task_items = build_task_items(emp_tasks, templates_by_key, today=today)
     manager = db_session.get(Employee, emp.manager_id) if emp.manager_id else None
 
@@ -609,15 +623,15 @@ def _build_review_payload(
         known_names.append(emp.buddy_name)
 
     metrics_dict = metrics.model_dump()
-    if viewer_role == "manager":
+    if is_manager:
         metrics_dict["risk_signals"] = [
-            re.sub(
-                r"^Low\s+(day_30|day_90)\s+survey\s+score\s*\([12]/5\)",
-                lambda m: f"Confidential {'Day-30' if m.group(1).lower() == 'day_30' else 'Day-90'} survey under HR review",
+            sig
+            for sig in metrics_dict["risk_signals"]
+            if not re.match(
+                r"^(?:Low|Neutral)\s+(?:day_30|day_90)\s+survey\s+score\s*\([1-5]/5\).*$",
                 sig,
                 flags=re.IGNORECASE,
             )
-            for sig in metrics_dict["risk_signals"]
         ]
 
     return {
@@ -641,12 +655,8 @@ def _build_review_payload(
         "surveys": [
             {
                 "survey_type": s.survey_type,
-                "score": s.score,
-                "comment": (
-                    "Confidential feedback escalated to HR"
-                    if viewer_role == "manager" and s.score <= 2
-                    else s.comment
-                ),
+                "score": None if is_manager else s.score,
+                "comment": "Submitted (HR-confidential)" if is_manager else s.comment,
             }
             for s in surveys
         ],
@@ -693,9 +703,14 @@ def run_employee_review(
     return _run_coro(_execute())
 
 
-def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str, Any]:
+def run_bundled_manager_digest(
+    manager_id: str,
+    db_session: Session,
+    viewer_role: str = "hr",
+) -> dict[str, Any]:
     """Zero-Spam Rule: bundle all pending items for a manager's joiners into ONE draft email."""
     t0 = time.perf_counter()
+    is_manager_view = viewer_role == "manager"
     manager = _resolve_employee(db_session, manager_id)
     reports = (
         db_session.query(Employee)
@@ -714,7 +729,14 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
     for emp in reports:
         emp_tasks = db_session.query(EmployeeTask).filter_by(employee_id=emp.id).all()
         surveys = db_session.query(Survey).filter_by(employee_id=emp.id).all()
-        metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
+        metrics = compute_employee_metrics(
+            emp,
+            emp_tasks,
+            templates_by_key,
+            surveys,
+            today=today,
+            include_survey_penalty=not is_manager_view,
+        )
         items = build_task_items(emp_tasks, templates_by_key, today=today)
 
         pending_actionable = [
@@ -728,7 +750,7 @@ def run_bundled_manager_digest(manager_id: str, db_session: Session) -> dict[str
         emp_priority = compute_deterministic_priority(
             sensitive_access_status=metrics.sensitive_access_status,
             health_score=int(metrics.health_score),
-            has_negative_survey=any(s.score <= 2 for s in surveys),
+            has_negative_survey=(False if is_manager_view else any(s.score <= 2 for s in surveys)),
             max_overdue_days=max_overdue_days,
             has_blockers=bool(metrics.critical_path_blockers),
         )

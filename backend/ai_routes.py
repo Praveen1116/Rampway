@@ -504,7 +504,7 @@ def trigger_manager_digest(
             detail="Target employee is not a manager or HR lead",
         )
 
-    digest = run_bundled_manager_digest(mgr.id, db)
+    digest = run_bundled_manager_digest(mgr.id, db, viewer_role=user.role_type)
 
     action, deduped = _upsert_pending_action(
         db,
@@ -576,13 +576,21 @@ def nudge_joiner(
     pending.sort(key=lambda t: (0 if t.overdue_days > 0 else 1, -t.overdue_days, t.due_date))
 
     surveys = db.query(Survey).filter_by(employee_id=emp.id).all()
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
+    is_manager_view = user.role_type == "manager"
+    metrics = compute_employee_metrics(
+        emp,
+        emp_tasks,
+        templates_by_key,
+        surveys,
+        today=today,
+        include_survey_penalty=not is_manager_view,
+    )
     compliance_overdue = any(t.is_compliance and t.overdue_days > 0 for t in pending)
     max_overdue_days = max((t.overdue_days for t in items if t.status != "completed"), default=0)
     priority = compute_deterministic_priority(
         sensitive_access_status=metrics.sensitive_access_status,
         health_score=int(metrics.health_score),
-        has_negative_survey=any(s.score <= 2 for s in surveys),
+        has_negative_survey=(False if is_manager_view else any(s.score <= 2 for s in surveys)),
         max_overdue_days=max_overdue_days,
         has_blockers=bool(metrics.critical_path_blockers),
     )
@@ -975,14 +983,9 @@ def _build_todays_activity(
             for s in survey_rows:
                 if _matches_today(s.submitted_at):
                     r_name = emp_names.get(s.employee_id, "Direct report")
-                    if s.score <= 2:
-                        bullets.append(
-                            f"- {r_name} submitted a {_survey_label(s.survey_type)} survey (under confidential HR review)"
-                        )
-                    else:
-                        bullets.append(
-                            f"- {r_name} submitted a {_survey_label(s.survey_type)} survey ({s.score}/5)"
-                        )
+                    bullets.append(
+                        f"- {r_name} submitted a {_survey_label(s.survey_type)} survey (HR-confidential)"
+                    )
 
     else:
         # HR scope: HR actions matching actor_id/actor_name or actor_role='hr' (zero raw negative survey text)
@@ -1111,7 +1114,14 @@ def build_copilot_live_context(user: Employee, db: Session) -> str:
         for emp in reports:
             emp_tasks = db.query(EmployeeTask).filter_by(employee_id=emp.id).all()
             surveys = db.query(Survey).filter_by(employee_id=emp.id).all()
-            metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=demo_today)
+            metrics = compute_employee_metrics(
+                emp,
+                emp_tasks,
+                templates_by_key,
+                surveys,
+                today=demo_today,
+                include_survey_penalty=False,
+            )
             items = build_task_items(emp_tasks, templates_by_key, today=demo_today)
             ov_unblocked = sorted(
                 [t for t in items if t.status != "completed" and not t.is_blocked and t.overdue_days > 0],
@@ -1124,12 +1134,11 @@ def build_copilot_live_context(user: Employee, db: Session) -> str:
                 f"{t.title} ({_copilot_owner_label(t.owner_type)}, {t.overdue_days}d)"
                 for t in ov_unblocked[:3]
             ) or "None"
-            neg_notes = [
-                f"{_survey_label(s.survey_type)} survey: Submitted (under confidential HR review)"
+            survey_notes = [
+                f"{_survey_label(s.survey_type)} survey: Submitted (HR-confidential)"
                 for s in surveys
-                if s.score <= 2
             ]
-            survey_suffix = f" | {'; '.join(neg_notes)}" if neg_notes else ""
+            survey_suffix = f" | {'; '.join(survey_notes)}" if survey_notes else ""
             lines.append(
                 f"- {emp.name} | {emp.designation} | J {metrics.joiner_output_pct}% / C {metrics.company_delivery_pct}% | "
                 f"Health {metrics.health_score}/100 | Access {metrics.sensitive_access_status} | "
@@ -1589,9 +1598,10 @@ def sync_living_brief_to_notion(
         .order_by(Survey.submitted_at.desc())
         .all()
     )
-    events_q = db.query(ActivityEvent).filter_by(employee_id=emp.id)
-    if user.role_type == "manager":
-        events_q = events_q.filter(ActivityEvent.event_type != "negative_survey_escalated")
+    events_q = db.query(ActivityEvent).filter(
+        ActivityEvent.employee_id == emp.id,
+        ActivityEvent.event_type != "negative_survey_escalated",
+    )
     events = (
         events_q
         .order_by(ActivityEvent.created_at.desc())
@@ -1600,7 +1610,16 @@ def sync_living_brief_to_notion(
     )
 
     today = get_demo_today(db)
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today)
+    # Shared Notion Living Brief page is readable by managers outside Rampway RBAC:
+    # always use manager-safe metrics and neutral survey wording on the shared page.
+    metrics = compute_employee_metrics(
+        emp,
+        emp_tasks,
+        templates_by_key,
+        surveys,
+        today=today,
+        include_survey_penalty=False,
+    )
     items = build_task_items(emp_tasks, templates_by_key, today=today)
 
     completed_titles = [t.title for t in items if t.status == "completed"][-5:]
@@ -1618,15 +1637,8 @@ def sync_living_brief_to_notion(
         for n in manual_notes
     ]
 
-    risk_signals_out = (
-        _redact_risk_signals_for_manager(metrics.risk_signals)
-        if user.role_type == "manager"
-        else metrics.risk_signals
-    )
-    activity_titles = [
-        _redact_event_for_manager(e).title if user.role_type == "manager" else e.title
-        for e in events
-    ]
+    risk_signals_out = _redact_risk_signals_for_manager(metrics.risk_signals)
+    activity_titles = [_redact_event_for_manager(e).title for e in events]
     title = f"Rampway 30/90 Living Brief — {emp.name} ({emp.entity})"
     sections: dict[str, Any] = {
         "Snapshot": (
@@ -1639,11 +1651,7 @@ def sync_living_brief_to_notion(
         "Recent Completed Milestones": completed_titles or ["No milestones completed yet."],
         "Upcoming / Pending Tasks": pending_titles or ["All onboarding tasks completed."],
         "Experience Surveys": [
-            (
-                f"{_survey_label(s.survey_type)}: Submitted (under confidential HR review)"
-                if user.role_type == "manager" and s.score <= 2
-                else f"{_survey_label(s.survey_type)}: {s.score}/5 — {s.comment or 'No comment'}"
-            )
+            f"{_survey_label(s.survey_type)}: Submitted (HR-confidential)"
             for s in surveys
         ] or ["No surveys submitted yet."],
         "Reviewer & HR Notes": formatted_notes or ["No reviewer or HR notes yet."],

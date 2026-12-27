@@ -761,7 +761,7 @@ export function ManagerView({
                     <div className="flex items-center gap-2">
                       {isRedacted ? (
                         <span className="text-[12.5px] font-medium text-[#57534E]">
-                          {label} Survey · Submitted (under confidential HR review)
+                          {label} Survey · Submitted (HR-confidential)
                         </span>
                       ) : (
                         <>

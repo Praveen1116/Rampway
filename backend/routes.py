@@ -110,12 +110,12 @@ def _append_audit(
     )
 
 
-_LOW_SURVEY_EVENT_RE = re.compile(
-    r"^(?P<prefix>.+?)\s+submitted\s+(?P<stype>day_30|day_90|Day-30|Day-90)\s+survey\s*\((?P<score>[12])/5\)\s*$",
+_SURVEY_EVENT_RE = re.compile(
+    r"^(?P<prefix>.+?)\s+submitted\s+(?P<stype>day_30|day_90|Day-30|Day-90)\s+survey(?:\s*\([1-5]/5\))?\s*$",
     re.IGNORECASE,
 )
-_LOW_SURVEY_SIGNAL_RE = re.compile(
-    r"^Low\s+(?P<stype>day_30|day_90)\s+survey\s+score\s*\([12]/5\)(?P<tail>.*)$",
+_SURVEY_SIGNAL_RE = re.compile(
+    r"^(?:Low|Neutral)\s+(?P<stype>day_30|day_90)\s+survey\s+score\s*\([1-5]/5\).*$",
     re.IGNORECASE,
 )
 
@@ -133,33 +133,26 @@ def _redact_event_for_manager(event: ActivityEvent) -> ActivityEventOut:
         meta = json.loads(event.metadata_json or "{}")
     except json.JSONDecodeError:
         meta = {}
-    score = meta.get("score")
-    match = _LOW_SURVEY_EVENT_RE.match(event.title or "")
-    if (isinstance(score, int) and score <= 2) or match:
-        stype = str(meta.get("survey_type") or (match.group("stype") if match else "day_30"))
-        prefix = match.group("prefix") if match else (event.title.split(" submitted ")[0] if " submitted " in (event.title or "") else "Joiner")
-        safe_meta = {k: v for k, v in meta.items() if k != "score"}
-        safe_meta["redacted"] = True
-        return out.model_copy(
-            update={
-                "title": f"{prefix} submitted {_survey_label(stype)} survey (under HR review)",
-                "metadata_json": json.dumps(safe_meta),
-            }
-        )
-    return out
+    match = _SURVEY_EVENT_RE.match(event.title or "")
+    stype = str(meta.get("survey_type") or (match.group("stype") if match else "day_30"))
+    prefix = (
+        match.group("prefix")
+        if match
+        else (event.title.split(" submitted ")[0] if " submitted " in (event.title or "") else "Joiner")
+    )
+    safe_meta = {k: v for k, v in meta.items() if k != "score"}
+    safe_meta["redacted"] = True
+    return out.model_copy(
+        update={
+            "title": f"{prefix} submitted {_survey_label(stype)} survey (HR-confidential)",
+            "importance": "medium",
+            "metadata_json": json.dumps(safe_meta),
+        }
+    )
 
 
 def _redact_risk_signals_for_manager(signals: list[str]) -> list[str]:
-    result: list[str] = []
-    for sig in signals:
-        m = _LOW_SURVEY_SIGNAL_RE.match(sig)
-        if m:
-            result.append(
-                f"Confidential {_survey_label(m.group('stype'))} survey under HR review{m.group('tail')}"
-            )
-        else:
-            result.append(sig)
-    return result
+    return [sig for sig in signals if not _SURVEY_SIGNAL_RE.match(sig)]
 
 
 def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> DashboardOut:
@@ -189,17 +182,24 @@ def _build_dashboard(db: Session, emp: Employee, viewer_role: str = "hr") -> Das
     serialized_surveys: list[SurveyOut] = []
     for s in surveys:
         out = SurveyOut.model_validate(s)
-        if viewer_role == "manager" and s.score <= 2:
+        if viewer_role == "manager":
             out = out.model_copy(
                 update={
                     "score": None,
-                    "comment": "Under confidential HR review",
+                    "comment": "Submitted (HR-confidential)",
                     "redacted": True,
                 }
             )
         serialized_surveys.append(out)
 
-    metrics = compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=get_demo_today(db))
+    metrics = compute_employee_metrics(
+        emp,
+        emp_tasks,
+        templates_by_key,
+        surveys,
+        today=get_demo_today(db),
+        include_survey_penalty=(viewer_role != "manager"),
+    )
     if viewer_role == "manager":
         metrics = metrics.model_copy(
             update={"risk_signals": _redact_risk_signals_for_manager(metrics.risk_signals)}
@@ -229,12 +229,25 @@ def _build_summary(
     templates_by_key: dict[str, TaskTemplate],
     mgr_names: dict[str, str],
     today: date | None = None,
+    viewer_role: str = "hr",
 ) -> EmployeeSummaryOut:
+    metrics = compute_employee_metrics(
+        emp,
+        emp_tasks,
+        templates_by_key,
+        surveys,
+        today=today,
+        include_survey_penalty=(viewer_role != "manager"),
+    )
+    if viewer_role == "manager":
+        metrics = metrics.model_copy(
+            update={"risk_signals": _redact_risk_signals_for_manager(metrics.risk_signals)}
+        )
     return EmployeeSummaryOut(
         employee=EmployeeOut.model_validate(emp),
         manager_name=mgr_names.get(emp.manager_id) if emp.manager_id else None,
         welcome_line=welcome_line(emp.entity),
-        metrics=compute_employee_metrics(emp, emp_tasks, templates_by_key, surveys, today=today),
+        metrics=metrics,
     )
 
 
@@ -277,7 +290,15 @@ def list_employees(
 
     today = get_demo_today(db)
     return [
-        _build_summary(e, tasks_by_emp[e.id], surveys_by_emp[e.id], templates_by_key, mgr_names, today=today)
+        _build_summary(
+            e,
+            tasks_by_emp[e.id],
+            surveys_by_emp[e.id],
+            templates_by_key,
+            mgr_names,
+            today=today,
+            viewer_role=user.role_type,
+        )
         for e in employees
     ]
 
@@ -719,7 +740,11 @@ def export_my_data(
     emp = db.get(Employee, employee_id)
     if emp is None:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Employee not found")
-    _assert_can_view_employee(user, emp)
+    if user.role_type != "hr" and user.id != emp.id:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Forbidden: only HR or the employee themselves can export this data",
+        )
 
     all_emps = {e.id: e for e in db.query(Employee).all()}
     manager = all_emps.get(emp.manager_id) if emp.manager_id else None
