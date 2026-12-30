@@ -3029,7 +3029,7 @@ def hr_create_joiner(
         manager_id=manager.id,
         buddy_name=None,
         join_date=join_date,
-        current_phase="onboarding",
+        current_phase="pre_joining" if join_date > get_demo_now(db).date() else "onboarding",
     )
     db.add(emp)
     db.flush()
