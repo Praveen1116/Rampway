@@ -8,6 +8,8 @@ import { ManagerView } from "./components/ManagerView";
 import { TopBar } from "./components/TopBar";
 import type { Employee, ToastMessage } from "./types";
 
+const DEMO_USER_SESSION_KEY = "rampway_demo_user_id";
+
 export function App() {
   const [demoUsers, setDemoUsers] = useState<Employee[]>([]);
   const [currentUserId, setCurrentUserId] = useState<string | null>(null);
@@ -83,8 +85,27 @@ export function App() {
         const users = await api.getDemoUsers();
         if (!active) return;
         setDemoUsers(users);
-        // Default to HR Lead (Ananya) or first available user
-        const defaultUser = users.find((u) => u.id === "hr_ananya") || users[0] || null;
+        let savedId: string | null = null;
+        try {
+          savedId = window.sessionStorage.getItem(DEMO_USER_SESSION_KEY);
+        } catch {
+          savedId = null;
+        }
+        const restoredUser = savedId ? users.find((u) => u.id === savedId) : undefined;
+        // Default to HR Lead (Ananya), first HR user, or first available user
+        const defaultUser =
+          restoredUser ||
+          users.find((u) => u.id === "hr_ananya") ||
+          users.find((u) => u.role_type === "hr") ||
+          users[0] ||
+          null;
+        if (savedId && !restoredUser) {
+          try {
+            window.sessionStorage.removeItem(DEMO_USER_SESSION_KEY);
+          } catch {
+            // Ignore storage errors
+          }
+        }
         setCurrentUserId(defaultUser ? defaultUser.id : null);
       } catch (err) {
         if (!active) return;
@@ -113,6 +134,11 @@ export function App() {
         dismissedToastUsers={dismissedToastUsers}
         onDismissDueToast={dismissDueToast}
         onSwitchUser={(id) => {
+          try {
+            window.sessionStorage.setItem(DEMO_USER_SESSION_KEY, id);
+          } catch {
+            // Ignore storage errors
+          }
           setAutoPrompt(null);
           setCopilotOpen(false);
           setCurrentUserId(id);
